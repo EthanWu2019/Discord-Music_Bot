@@ -101,6 +101,18 @@ def _eligibility(info: dict[str, Any], max_seconds: int) -> str | None:
     return None
 
 
+def _explain(error: BaseException) -> str:
+    """Turn an extractor failure into a message the user can act on."""
+    from yt_dlp.utils import GeoRestrictedError, UnavailableVideoError
+
+    if isinstance(error, GeoRestrictedError):
+        return "该内容在当前地区不可用。"
+    if isinstance(error, UnavailableVideoError):
+        # The platform is rate limiting or temporarily refusing the request.
+        return "平台暂时无法提供该音频，请稍后重试。"
+    return "平台未提供可播放的公开音频。"
+
+
 def _progress_hook(cancelled):
     """Abort a running download as soon as the request is no longer wanted."""
     if cancelled is None:
@@ -260,6 +272,12 @@ async def download(
     except RemoteAudioError:
         raise
     except Exception as exc:
+        from yt_dlp.utils import DownloadCancelled
+
+        if isinstance(exc, DownloadCancelled):
+            # The request was superseded. This is a normal outcome, not a failure.
+            log.info("Platform fetch cancelled for %s", reference.key)
+            raise RemoteAudioError("已取消。") from exc
         # Extractor errors can carry signed media URLs. Never log the message.
         log.warning("Platform fetch failed for %s (%s)", reference.key, type(exc).__name__)
-        raise RemoteAudioError(reasons[-1] if reasons else "平台未提供可播放的公开音频。") from exc
+        raise RemoteAudioError(reasons[-1] if reasons else _explain(exc)) from exc
