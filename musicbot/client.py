@@ -76,7 +76,14 @@ class MusicClient(discord.Client):
     async def on_guild_join(self, guild):
         log.info("Guild joined, total=%d", len(self.guilds))
 
+    async def on_guild_available(self, guild):
+        log.info("Guild available, total=%d", len(self.guilds))
+
+    async def on_guild_unavailable(self, guild):
+        log.info("Guild temporarily unavailable, total=%d", len(self.guilds))
+
     async def on_guild_remove(self, guild):
+        log.info("Guild removed, total=%d", len(self.guilds))
         await self.players.disconnected(guild.id)
 
     async def on_voice_state_update(self, member, before, after):

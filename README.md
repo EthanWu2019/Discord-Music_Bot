@@ -17,7 +17,7 @@ B站、Spotify、YouTube 和 SoundCloud 的单曲链接可以混合收藏。播�
 | 发布播放卡片的文字频道 | 查看频道、发送消息、嵌入链接 |
 | 播放音乐的语音频道 | 查看频道、连接、说话 |
 
-用应用的安装链接邀请机器人，也可将下方的 `YOUR_APPLICATION_ID` 换成自己的应用 ID 并在浏览器打开。每个目标服务器都要邀请一次。
+在 **Installation → Default Install Settings → Guild Install** 保存这两项授权范围及上表权限。若服务器里能使用 `/play`，但成员列表里没有机器人，可能只安装了应用命令。请有「管理服务器」权限的成员通过下面的链接重新授权，确认选择「添加到服务器」。将 `YOUR_APPLICATION_ID` 换成自己的应用 ID，每个目标服务器都要邀请一次。
 
 ```text
 https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot%20applications.commands&permissions=3165184&integration_type=0

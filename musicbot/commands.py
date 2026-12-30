@@ -63,11 +63,29 @@ def _format_page(entries: list[str], count: int, page: int, heading: str) -> str
 
 
 def voice(i: Interaction) -> discord.VoiceChannel:
+    # A commands-only installation still gets a synthetic Guild and even a
+    # synthetic bot member from discord.py. Only the gateway has voice states.
+    if isinstance(i.user, discord.Member):
+        guild = i.client.get_guild(i.guild_id)
+        if guild is None and i.client.is_ready():
+            log.info("Voice check blocked reason=guild_missing")
+            raise ValueError(
+                "机器人还没连接到本服务器。如果刚邀请，请稍后重试。"
+                "若成员列表里没有机器人，请管理员重新「添加到服务器」，安装时同时授权 bot 和应用命令。"
+            )
+        if guild is None or guild.unavailable or guild is not i.user.guild:
+            log.info("Voice check blocked reason=guild_unavailable")
+            raise ValueError("本服务器的语音状态暂时不可用，请等 Discord 完成同步后重试。")
     state = getattr(i.user, "voice", None)
+    if state and isinstance(state.channel, discord.StageChannel):
+        log.info("Voice check blocked reason=stage_channel")
+        raise ValueError("当前是舞台频道，请切换到本服务器的普通语音频道。")
     if not state or not isinstance(state.channel, discord.VoiceChannel):
+        log.info("Voice check blocked reason=no_voice_channel")
         raise ValueError("请先加入本服务器的普通语音频道。")
     channel = state.channel
     if channel.guild.id != i.guild_id:
+        log.info("Voice check blocked reason=guild_mismatch")
         raise ValueError("语音频道与指令不属于同一个服务器。")
     return channel
 
@@ -155,6 +173,12 @@ async def enqueue(bot: MusicClient, i: Interaction, tracks: list[Track]) -> str:
     channel = voice(i)
     perms = channel.permissions_for(channel.guild.me)
     if not (perms.view_channel and perms.connect and perms.speak):
+        log.info(
+            "Voice check blocked reason=permissions view=%d connect=%d speak=%d",
+            perms.view_channel,
+            perms.connect,
+            perms.speak,
+        )
         raise ValueError("机器人需要在当前语音频道拥有查看、连接和说话权限。")
     # Do not retain the interaction or its expiring webhook token for a long queue.
     target = i.channel_id
