@@ -257,9 +257,9 @@ async def test_soundcheck_is_short_reusable_and_separate_from_library(tmp_path, 
     assert track.path.parent == tmp_path.resolve() / "soundcheck" / "audio" / "5"
     assert (await service.soundcheck(5)).path == track.path
     assert library.search(5, "") == []
-    source = BufferedOpusSource(track.path, buffer_seconds=4)
+    source = BufferedOpusSource(track.path, buffer_seconds=8)
     try:
-        assert len(list(iter(source.read, b""))) == 101  # 2 s at 50 Hz plus encoder padding
+        assert len(list(iter(source.read, b""))) == 351  # 7 s at 50 Hz plus encoder padding
     finally:
         source.cleanup()
     http.get.assert_not_called()

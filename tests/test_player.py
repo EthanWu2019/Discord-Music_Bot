@@ -120,7 +120,9 @@ async def test_guilds_play_concurrently_and_joins_are_serialised(manager):
     gate.set()
     assert await asyncio.gather(first, second) == [1, 2]
     await until(a.voice.is_playing)
-    a.connect.assert_awaited_once_with(timeout=20, reconnect=True, self_deaf=True)
+    a.connect.assert_awaited_once_with(
+        timeout=20, reconnect=True, self_deaf=True, cls=player.MusicVoiceClient
+    )
     assert a.voice.history[-1].buffer == 8
     assert manager.snapshot(1) == [track(1), track(2)]
     assert manager.current(2) == track(3)
@@ -357,3 +359,59 @@ async def test_shutdown_waits_for_in_flight_connect(manager):
     await closing
     channel.voice.disconnect.assert_awaited_once_with(force=True)
     assert not channel.voice.history
+
+
+async def test_transport_connected_but_sender_not_ready(manager):
+    channel = Channel()
+    dave = SimpleNamespace(ready=False, can_encrypt=False)
+    channel.voice._connection = SimpleNamespace(dave_protocol_version=1, dave_session=dave)
+    await manager.enqueue(channel, [track(1)], AsyncMock())
+    await asyncio.sleep(0.08)
+    assert not channel.voice.history
+    dave.ready = True
+    await asyncio.sleep(0.08)
+    assert not channel.voice.history
+    dave.can_encrypt = True
+    await until(channel.voice.is_playing)
+    assert len(channel.voice.history) == 1
+
+
+async def test_muted_session_does_not_consume_audio():
+    manager = PlayerManager(reconnect_seconds=0.08)
+    channel = Channel()
+    channel.guild.me = SimpleNamespace(
+        voice=SimpleNamespace(mute=True, self_mute=False, suppress=False)
+    )
+    notify = AsyncMock()
+    await manager.enqueue(channel, [track(1)], notify)
+    await until(lambda: notify.await_count == 1)
+    assert "静音" in notify.await_args.args[0]
+    assert not channel.voice.history and not channel.voice.connected
+    await manager.close()
+
+
+async def test_skip_during_voice_handshake(manager):
+    channel = Channel()
+    dave = SimpleNamespace(ready=False, can_encrypt=False)
+    channel.voice._connection = SimpleNamespace(dave_protocol_version=1, dave_session=dave)
+    await manager.enqueue(channel, [track(1), track(2)], AsyncMock())
+    await asyncio.sleep(0.03)
+    await manager.control(channel, "skip")
+    dave.ready = dave.can_encrypt = True
+    await until(channel.voice.is_playing)
+    assert [s.path for s in channel.voice.history] == [track(2).path]
+
+
+async def test_normal_soundcheck_stays_in_channel_during_idle_grace(manager):
+    channel = Channel()
+    assert manager.idle_seconds == 1200
+    await manager.enqueue(channel, [track(0)], AsyncMock())
+    await until(channel.voice.is_playing)
+    await channel.voice.finish()
+    await until(lambda: manager.current(1) is None)
+    await asyncio.sleep(0.05)
+    assert channel.voice.connected
+    channel.voice.disconnect.assert_not_awaited()
+    await manager.enqueue(channel, [track(2)], AsyncMock())
+    await until(channel.voice.is_playing)
+    assert channel.connect.await_count == 1

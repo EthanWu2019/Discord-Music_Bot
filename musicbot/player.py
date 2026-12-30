@@ -16,6 +16,7 @@ import discord
 
 from .audio import BufferedOpusSource
 from .library import Track
+from .voice import MusicVoiceClient, counters, voice_block, wait_ready
 
 log = logging.getLogger(__name__)
 Notify = Callable[[str], Awaitable[None]]
@@ -37,6 +38,7 @@ class _Session:
     now: _Request | None = None
     idle: asyncio.Task[None] | None = None
     loading: asyncio.Lock = field(default_factory=asyncio.Lock)
+    settling: bool = True
 
 
 class PlayerManager:
@@ -97,12 +99,16 @@ class PlayerManager:
             try:
                 if session is None:
                     voice = await channel.connect(
-                        timeout=self.reconnect_seconds, reconnect=True, self_deaf=True
+                        timeout=self.reconnect_seconds,
+                        reconnect=True,
+                        self_deaf=True,
+                        cls=MusicVoiceClient,
                     )
                     session = _Session(guild_id, voice)
                     self._sessions[guild_id] = session
                 elif getattr(session.voice.channel, "id", None) != channel.id:
                     await session.voice.move_to(channel, timeout=self.reconnect_seconds)
+                    session.settling = True
             except (discord.DiscordException, OSError, RuntimeError) as exc:
                 log.warning("Voice join failed in %s: %s", guild_id, type(exc).__name__)
                 raise ValueError("无法加入语音频道，请检查连接、说话权限和网络后重试。") from exc
@@ -141,25 +147,35 @@ class PlayerManager:
                 source = await asyncio.to_thread(BufferedOpusSource, path, self.buffer_seconds)
                 if session.now is not item:
                     return
-                # discord.py resumes an active voice thread during a brief outage.
-                # Also cover the gap between two songs, where no such thread exists.
+                loop = asyncio.get_running_loop()
+                start = loop.time()
                 try:
                     async with asyncio.timeout(self.reconnect_seconds):
-                        while session.now is item and not session.voice.is_connected():  # noqa: ASYNC110 - public voice API has no readiness event
-                            await asyncio.sleep(0.1)
+                        await wait_ready(session.voice, lambda: session.now is item, session.settling)
                 except TimeoutError:
                     async with self._lock(session.guild_id):
                         if session.now is item:
-                            self._spawn(self._notify(item, "语音连接未恢复，已退出频道并清空队列。"))
+                            reason = voice_block(session.voice) or "语音连接超时"
+                            log.warning("Voice readiness timed out: %s", reason)
+                            self._spawn(self._notify(item, f"{reason}。已退出频道，请重试。"))
                             await self._leave(session)
                     return
                 if session.now is not item:
                     return
-                loop = asyncio.get_running_loop()
+                session.settling = False
+                baseline = counters(session.voice)
+                if item.track.id == 0:
+                    log.info(
+                        "Soundcheck ready wait_ms=%d dave=%d",
+                        round((loop.time() - start) * 1000),
+                        baseline.version,
+                    )
 
                 def after(error: Exception | None) -> None:
                     # discord.py invokes this callback on its audio sender thread.
                     if not loop.is_closed():
+                        if item.track.id == 0:
+                            loop.call_soon_threadsafe(self._report_check, session, item, baseline)
                         loop.call_soon_threadsafe(self._finished, session, item, error or source.error)
 
                 session.voice.play(source, after=after)
@@ -171,6 +187,19 @@ class PlayerManager:
             finally:
                 if source is not None and not handed_off:
                     await asyncio.to_thread(source.cleanup)
+
+    def _report_check(self, session, item, baseline):
+        if session.now is not item:
+            return
+        end = counters(session.voice)
+        sent = end.sent - baseline.sent
+        failed = end.failed - baseline.failed
+        encrypted = end.encrypted - baseline.encrypted
+        log.info(
+            "Soundcheck finished udp_sent=%d udp_errors=%d dave_frames=%d", sent, failed, encrypted
+        )
+        if failed or not sent or (baseline.version and encrypted <= 0):
+            self._spawn(self._notify(item, "试音发送异常，请先用 /leave 退出，再重新试音。"))
 
     def _finished(self, session: _Session, item: _Request, error: Exception | None) -> None:
         if session.now is not item:

@@ -52,7 +52,7 @@ chmod 600 .env
 .venv/bin/python -m musicbot run
 ```
 
-在 Discord 服务器的文字频道输入 `/help`。加入普通语音频道，在队列为空时执行 `/soundcheck`。听到两声短提示音后，用 `/play` 的 `audio` 选项上传一段有权播放的音频，执行 `/now` 和 `/queue` 检查播放状态。用 `/leave` 立即退出。
+在 Discord 服务器的文字频道输入 `/help`。加入普通语音频道，在队列为空时执行 `/soundcheck`。语音连接就绪后，7 秒内会响四声。确认听到后，用 `/play` 的 `audio` 选项上传一段有权播放的音频，执行 `/now` 和 `/queue` 检查播放状态。用 `/leave` 立即退出。
 
 如需单独保存配置，可在运行命令前执行 `export MUSIC_ENV_FILE="$HOME/.config/discord-music/bot.env"`。先在该位置放好配置文件，并将其权限设为 `600`。后台服务需要单独指定相同的环境变量。
 

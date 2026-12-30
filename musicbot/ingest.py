@@ -103,15 +103,18 @@ async def fetch_attachment(http: aiohttp.ClientSession, audio: discord.Attachmen
     raise ValueError("附件下载不完整，重试后仍未成功，请稍后重新上传。")
 
 
+SOUNDCHECK_SECONDS = 7
+
+
 def test_signal(file: Path) -> None:
-    """A quiet non-musical 1 kHz sound check. Two short pulses, with fades."""
+    """Four gently faded 750 Hz pulses. Leave room for voice startup and playout."""
     with wave.open(str(file), "wb") as output:
         output.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
         samples = bytearray()
-        for i in range(96000):
-            t = (i % 48000) / 48000
-            envelope = max(0, min(1, (t - 0.2) * 60, (0.57 - t) * 60))
-            samples.extend(struct.pack("<h", int(2000 * envelope * math.sin(2 * math.pi * 1000 * t))))
+        for i in range(SOUNDCHECK_SECONDS * 48000):
+            t = (i / 48000 - 1) % 1.5
+            envelope = max(0, min(1, t * 40, (0.62 - t) * 40)) if i >= 48000 else 0
+            samples.extend(struct.pack("<h", int(7000 * envelope * math.sin(2 * math.pi * 750 * t))))
         output.writeframes(samples)
 
 
@@ -175,6 +178,6 @@ class Ingest:
                 src = Path(folder) / "check.wav"
                 await asyncio.to_thread(test_signal, src)
                 path = await asyncio.to_thread(
-                    transcode, src, root, guild, max_seconds=3, max_storage_mb=1
+                    transcode, src, root, guild, max_seconds=SOUNDCHECK_SECONDS, max_storage_mb=1
                 )
-            return Track(0, "试音 · 两声短提示音", "本地", None, path)
+            return Track(0, "试音 · 四声提示音", "本地", None, path)

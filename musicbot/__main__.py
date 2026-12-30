@@ -17,7 +17,7 @@ import discord
 from .audio import BufferedOpusSource, transcode
 from .client import MusicClient
 from .config import Settings, check_audio
-from .ingest import test_signal
+from .ingest import SOUNDCHECK_SECONDS, test_signal
 from .library import Library, normalize_url
 
 
@@ -109,7 +109,7 @@ async def check():
             packets = 0
             while audio.read():
                 packets += 1
-            if audio.error or not 99 <= packets <= 102:
+            if audio.error or packets != SOUNDCHECK_SECONDS * 50 + 1:
                 raise ValueError("预缓冲读取失败。")
         finally:
             audio.cleanup()

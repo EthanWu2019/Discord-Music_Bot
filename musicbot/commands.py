@@ -339,13 +339,14 @@ def install(bot: MusicClient) -> None:
     for action, description in ACTIONS.items():
         add_action(action, description)
 
-    @tree.command(name="soundcheck", description="到当前语音频道播放两声轻提示音，测试连接与音量")
+    @tree.command(name="soundcheck", description="到当前语音频道播放四声提示音，测试连接与音量")
     @ac.checks.cooldown(1, 15, key=lambda i: i.guild_id)
     async def check(i: Interaction):
         voice(i)
         if bot.players.snapshot(i.guild_id):
             raise ValueError("队列中已有歌曲，请在空闲时试音。")
-        await reply(i, await enqueue(bot, i, [await bot.ingest.soundcheck(i.guild_id)]))
+        await enqueue(bot, i, [await bot.ingest.soundcheck(i.guild_id)])
+        await reply(i, "正在准备试音。语音连接就绪后，7 秒内会响四声。")
 
     @tree.command(name="help", description="查看点歌、上传、控制和混合歌单的使用方法")
     async def help_command(i: Interaction):
