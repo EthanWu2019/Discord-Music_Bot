@@ -7,6 +7,9 @@ dependencies = [
     "discord.py[voice]==2.7.1",
     "davey==0.2.3",
     "python-dotenv>=1.1,<2",
+    # Platform audio extraction. deno is the JavaScript runtime yt-dlp needs to read
+    # YouTube signatures, and it ships as a wheel for macOS and Linux alike.
+    "yt-dlp[deno]==2026.12.12",
 ]
 
 [dependency-groups]

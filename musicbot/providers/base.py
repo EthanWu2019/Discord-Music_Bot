@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import SplitResult
+
+if TYPE_CHECKING:
+    from .remote import RemoteAudio
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +51,19 @@ class LibraryFile:
     name: str
 
 
-AudioMatch = LibraryMatch | LibraryFile
+class RemoteAudioError(ValueError):
+    """The platform offered no playable public audio for this reference."""
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformAudio:
+    """A reference whose public audio can be fetched on demand for one guild."""
+
+    guild_id: int
+    reference: Reference
+
+
+AudioMatch = LibraryMatch | LibraryFile | PlatformAudio
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,8 +96,38 @@ class Provider(ABC):
         """Describe an optional public JSON metadata lookup."""
 
     async def resolve_audio(self, request: AudioRequest, catalog: Catalog) -> AudioMatch | None:
-        """Map a reference to an authorized library record, or return None."""
-        return catalog.lookup(request)
+        """Map a reference to an authorized library record, or return None.
+
+        The authorized library always wins. Only when this guild holds no audio for
+        the reference, and the platform offers public audio for it, the reference is
+        resolved to a platform fetch instead.
+        """
+        found = catalog.lookup(request)
+        if found is not None:
+            return found
+        if self.can_fetch(request.ref):
+            return PlatformAudio(request.guild_id, request.ref)
+        return None
+
+    def can_fetch(self, ref: Reference) -> bool:
+        """Whether this platform can serve public audio for this reference."""
+        return False
+
+    async def fetch_audio(
+        self,
+        ref: Reference,
+        destination: Path,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+        client=None,
+    ) -> "RemoteAudio | None":
+        """Download public audio for this reference into destination.
+
+        Return None when the platform offers no public audio for the reference. The
+        destination is a private directory owned by the caller. A platform that needs
+        network access of its own receives the shared HTTP client here.
+        """
+        return None
 
 
 def invalid_url() -> ValueError:

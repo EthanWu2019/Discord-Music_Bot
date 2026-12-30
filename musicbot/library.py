@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .providers import DEFAULT_PROVIDERS, LibraryFile, ProviderRegistry
+from .providers import DEFAULT_PROVIDERS, LibraryFile, PlatformAudio, ProviderRegistry
 
 
 @dataclass(frozen=True)
@@ -20,10 +20,11 @@ class Track:
     url: str | None
     path: Path | None
     asset: LibraryFile | None = None
+    stream: PlatformAudio | None = None
 
     @property
     def playable(self) -> bool:
-        return self.path is not None or self.asset is not None
+        return self.path is not None or self.asset is not None or self.stream is not None
 
 
 def normalize_url(url: str, *, providers: ProviderRegistry = DEFAULT_PROVIDERS) -> tuple[str, str, str]:

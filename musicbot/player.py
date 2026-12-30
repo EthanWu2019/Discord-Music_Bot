@@ -17,7 +17,7 @@ import discord
 
 from .audio import BufferedOpusSource
 from .library import Track
-from .providers import LibraryFile
+from .providers import LibraryFile, PlatformAudio
 from .voice import MusicVoiceClient, counters, voice_block, wait_ready
 
 log = logging.getLogger(__name__)
@@ -52,6 +52,7 @@ class PlayerManager:
         max_queue: int = 200,
         reconnect_seconds: float = 20,
         prepare_asset: Callable[[int, LibraryFile], Awaitable[Path]] | None = None,
+        prepare_stream: Callable[..., Awaitable[Path]] | None = None,
     ):
         if not all(math.isfinite(v) and v > 0 for v in (idle_seconds, max_queue, reconnect_seconds)):
             raise ValueError("队列长度和超时时间必须为正数。")
@@ -62,6 +63,7 @@ class PlayerManager:
         self.max_queue = max_queue
         self.reconnect_seconds = reconnect_seconds
         self.prepare_asset = prepare_asset
+        self.prepare_stream = prepare_stream
         self._sessions: dict[int, _Session] = {}
         # A long voice handshake must not block commands in another guild.
         self._locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
@@ -93,7 +95,17 @@ class PlayerManager:
         if not tracks or any(not track.playable for track in tracks):
             raise ValueError("请先为歌曲绑定可播放的音频文件。")
         for track in tracks:
-            if track.path is None and (
+            if track.path is not None:
+                continue
+            if track.stream is not None:
+                if (
+                    self.prepare_stream is None
+                    or not isinstance(track.stream, PlatformAudio)
+                    or track.stream.guild_id != guild_id
+                ):
+                    raise ValueError("该平台音频不属于本服务器或未配置抓取。")
+                continue
+            if (
                 self.prepare_asset is None
                 or not isinstance(track.asset, LibraryFile)
                 or track.asset.guild_id != guild_id
@@ -148,7 +160,22 @@ class PlayerManager:
         if session.now is not item:
             return
         path = item.track.path
-        if path is None:
+        if path is None and item.track.stream is not None:
+            # Keep slow library work out of the voice prefetch lock. After a skip,
+            # the next cached song can start even while the old file is being prepared.
+            assert self.prepare_stream is not None
+            try:
+                path = await self.prepare_stream(
+                    session.guild_id,
+                    item.track.stream,
+                    cancelled=lambda: session.now is not item,
+                )
+            except Exception as exc:  # noqa: BLE001 - isolate the fetch to this request
+                self._finished(session, item, exc)
+                return
+            if session.now is not item:
+                return
+        elif path is None:
             # Keep slow library work out of the voice prefetch lock. After a skip,
             # the next cached song can start even while the old file is being prepared.
             assert self.prepare_asset is not None and item.track.asset is not None

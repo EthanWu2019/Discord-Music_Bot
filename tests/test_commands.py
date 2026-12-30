@@ -19,7 +19,7 @@ LINK = "https://open.spotify.com/track/" + "a" * 22
 
 @pytest.fixture
 async def bot(tmp_path):
-    async with MusicClient(Settings(tmp_path, metadata=False)) as client:
+    async with MusicClient(Settings(tmp_path, metadata=False, fetch_platform=False)) as client:
         client.ingest = Ingest(client.settings, client.library, Mock())
         yield client
 
@@ -151,7 +151,7 @@ async def test_no_wrong_channel_join(bot):
 
 
 async def test_application_guard(tmp_path):
-    async with MusicClient(Settings(tmp_path, application_id=12345)) as client:
+    async with MusicClient(Settings(tmp_path, application_id=12345, fetch_platform=False)) as client:
         with pytest.raises(ValueError, match="不匹配"):
             await client.setup_hook()
         assert client.web is None

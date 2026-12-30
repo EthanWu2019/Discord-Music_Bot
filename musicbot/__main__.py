@@ -120,6 +120,12 @@ async def check():
             print(
                 f"OK  discord.py {discord.__version__}  语音依赖和编码正常  {packets} 个 Opus 包  {len(commands)} 个顶层指令"
             )
+        # Report the platform fetch stack. YouTube needs a JavaScript runtime.
+        from .providers.remote import _javascript_runtime
+
+        runtime = _javascript_runtime()
+        name = next(iter(runtime), "none")
+        print(f"OK  平台抓取  yt-dlp 已就绪  JavaScript 运行时 {name}")
 
 
 def main():

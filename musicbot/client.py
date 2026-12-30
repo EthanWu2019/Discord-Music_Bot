@@ -12,7 +12,7 @@ from .config import Settings
 from .ingest import Ingest
 from .library import Library
 from .player import PlayerManager
-from .providers import LibraryFile
+from .providers import LibraryFile, PlatformAudio
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +34,7 @@ class MusicClient(discord.Client):
             idle_seconds=settings.idle_seconds,
             buffer_seconds=settings.buffer_seconds,
             prepare_asset=self._prepare_asset,
+            prepare_stream=self._prepare_stream,
         )
         self.tree = MusicTree(
             self,
@@ -48,6 +49,9 @@ class MusicClient(discord.Client):
 
     async def _prepare_asset(self, guild: int, asset: LibraryFile) -> Path:
         return await self.ingest.prepare_asset(guild, asset)
+
+    async def _prepare_stream(self, guild: int, stream: PlatformAudio, *, cancelled=None) -> Path:
+        return await self.ingest.prepare_stream(guild, stream, cancelled=cancelled)
 
     async def setup_hook(self) -> None:
         if self.settings.application_id and self.application_id != self.settings.application_id:

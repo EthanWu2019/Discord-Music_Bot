@@ -21,11 +21,15 @@ import discord
 from .audio import MAX_INPUT_BYTES, transcode
 from .config import Settings
 from .library import Library, Track, normalize_url
-from .providers import DEFAULT_PROVIDERS, LibraryFile, ProviderRegistry
+from .providers import DEFAULT_PROVIDERS, LibraryFile, PlatformAudio, ProviderRegistry
 from .providers.catalog import open_asset
 from .resolution import AudioResolver
 
 log = logging.getLogger(__name__)
+# A platform download is slower than a local file. It gets its own budget.
+FETCH_SECONDS = 180
+# Never hold more than this many platform fetches at once across all guilds.
+FETCH_SLOTS = 4
 
 
 async def metadata_title(
@@ -124,11 +128,13 @@ class Ingest:
         providers: ProviderRegistry | None = None,
     ):
         self.providers = providers or library.providers
-        self.resolver = AudioResolver(library, self.providers)
+        self.resolver = AudioResolver(library, self.providers, fetch_platform=settings.fetch_platform)
         self.settings = settings
         self.lib = library
         self.http = http
         self.workers = asyncio.Semaphore(2)
+        # Platform downloads are slower and heavier than a local file open.
+        self.fetches = asyncio.Semaphore(FETCH_SLOTS)
         self.locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
     async def reference(self, guild: int, query: str) -> Track:
@@ -165,6 +171,55 @@ class Ingest:
 
         async with self._lock(guild), self.workers:
             return await asyncio.to_thread(prepare)
+
+    async def prepare_stream(self, guild: int, stream: PlatformAudio, *, cancelled=None) -> Path:
+        """Download the public audio for a reference and cache it in this guild.
+
+        The download lands in a private temporary directory. It is handed to the normal
+        FFmpeg pipeline as a file descriptor, so the transcoder never sees a network
+        address. The result is published into this guild's Opus cache by content hash.
+        """
+        if (
+            type(guild) is not int
+            or not 0 < guild < 2**63
+            or type(stream) is not PlatformAudio
+            or stream.guild_id != guild
+        ):
+            raise ValueError("无效的平台音频请求。")
+        reference = stream.reference
+        provider = self.providers.get(reference.key)
+        root = self.settings.root
+        async with self._lock(guild), self.fetches:
+            if cancelled is not None and cancelled():
+                raise ValueError("已取消。")
+            with tempfile.TemporaryDirectory(dir=root, prefix="fetch-") as folder:
+                destination = Path(folder)
+                try:
+                    async with asyncio.timeout(FETCH_SECONDS):
+                        fetched = await provider.fetch_audio(
+                            reference, destination, cancelled=cancelled, client=self.http
+                        )
+                except TimeoutError:
+                    raise ValueError("获取平台音频超时，请稍后重试。") from None
+                if fetched is None:
+                    raise ValueError("该平台没有提供可播放的公开音频。")
+                source = fetched.path
+                try:
+                    size = source.stat().st_size
+                except OSError:
+                    raise ValueError("无法读取下载的音频。") from None
+                if not 0 < size <= MAX_INPUT_BYTES:
+                    raise ValueError("下载的音频为空或超过大小限制。")
+                # The transcoder reads a verified descriptor of a local regular file.
+                path = await asyncio.to_thread(
+                    transcode,
+                    source,
+                    root,
+                    guild,
+                    max_seconds=self.settings.max_seconds,
+                    max_storage_mb=self.settings.max_storage_mb,
+                )
+            return path
 
     async def upload(
         self, guild: int, audio: discord.Attachment, title: str | None, link: str | None

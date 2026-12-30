@@ -1,9 +1,11 @@
 """Bilibili video references, including individual parts and opaque share links."""
 
 import re
+from pathlib import Path
 from urllib.parse import SplitResult
 
 from .base import Provider, Reference, TitleRequest, invalid_url, single
+from .remote import RemoteAudio, download
 
 
 class BilibiliProvider(Provider):
@@ -44,3 +46,13 @@ class BilibiliProvider(Provider):
         video = ref.source_id.partition("?")[0]
         params = {"bvid": video} if video.startswith("BV") else {"aid": video[2:]}
         return TitleRequest("https://api.bilibili.com/x/web-interface/view", params, ("data", "title"))
+
+    def can_fetch(self, ref: Reference) -> bool:
+        # A short share link hides its target behind a redirect, which is never followed.
+        return not ref.source_id.startswith("short:")
+
+    async def fetch_audio(
+        self, ref: Reference, destination: Path, *, cancelled=None, client=None
+    ) -> RemoteAudio | None:
+        # source_id already carries the part marker, so the canonical URL keeps ?p=.
+        return await download(ref, ref.url, destination, cancelled=cancelled)

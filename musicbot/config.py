@@ -21,6 +21,7 @@ class Settings:
     max_seconds: int = 1200
     max_storage_mb: int = 1024
     metadata: bool = True
+    fetch_platform: bool = True
 
     @classmethod
     def load(cls) -> Settings:
@@ -46,6 +47,7 @@ class Settings:
             max_seconds=number("MAX_TRACK_SECONDS", 1200, 1, 7200),
             max_storage_mb=number("GUILD_STORAGE_MB", 1024, 1, 102400),
             metadata=conf.get("FETCH_TITLES", "1") == "1",
+            fetch_platform=conf.get("FETCH_PLATFORM", "1") == "1",
         )
 
 

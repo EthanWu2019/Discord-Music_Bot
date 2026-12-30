@@ -6,8 +6,10 @@ from .base import (
     Catalog,
     LibraryFile,
     LibraryMatch,
+    PlatformAudio,
     Provider,
     Reference,
+    RemoteAudioError,
     TitleRequest,
 )
 from .registry import DEFAULT_PROVIDERS, ProviderRegistry, parse_reference
@@ -19,9 +21,11 @@ __all__ = [
     "Catalog",
     "LibraryFile",
     "LibraryMatch",
+    "PlatformAudio",
     "Provider",
     "ProviderRegistry",
     "Reference",
+    "RemoteAudioError",
     "TitleRequest",
     "parse_reference",
 ]

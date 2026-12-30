@@ -1,9 +1,12 @@
 """Spotify single-track references, including localized and embed URLs."""
 
 import re
+from pathlib import Path
 from urllib.parse import SplitResult
 
 from .base import Provider, Reference, TitleRequest, invalid_url
+from .preview import fetch as fetch_preview
+from .remote import RemoteAudio
 
 
 class SpotifyProvider(Provider):
@@ -30,3 +33,14 @@ class SpotifyProvider(Provider):
         return TitleRequest(
             "https://open.spotify.com/oembed", {"url": ref.url, "format": "json"}, ("title",)
         )
+
+    def can_fetch(self, ref: Reference) -> bool:
+        return True
+
+    async def fetch_audio(
+        self, ref: Reference, destination: Path, *, cancelled=None, client=None
+    ) -> RemoteAudio | None:
+        # Spotify publishes a short preview clip, never a full public track stream.
+        if client is None:
+            return None
+        return await fetch_preview(client, ref, destination, cancelled=cancelled)

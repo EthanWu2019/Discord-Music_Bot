@@ -1,9 +1,11 @@
 """YouTube and YouTube Music references share a single video ID."""
 
 import re
+from pathlib import Path
 from urllib.parse import SplitResult
 
 from .base import Provider, Reference, TitleRequest, invalid_url, single
+from .remote import RemoteAudio, download
 
 
 class YouTubeProvider(Provider):
@@ -37,3 +39,11 @@ class YouTubeProvider(Provider):
         return TitleRequest(
             "https://www.youtube.com/oembed", {"url": ref.url, "format": "json"}, ("title",)
         )
+
+    def can_fetch(self, ref: Reference) -> bool:
+        return True
+
+    async def fetch_audio(
+        self, ref: Reference, destination: Path, *, cancelled=None, client=None
+    ) -> RemoteAudio | None:
+        return await download(ref, ref.url, destination, cancelled=cancelled)

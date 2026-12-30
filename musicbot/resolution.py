@@ -8,7 +8,16 @@ from collections import defaultdict
 from dataclasses import replace
 
 from .library import Library, Track
-from .providers import AudioMatch, AudioRequest, Catalog, LibraryFile, LibraryMatch, ProviderRegistry
+from .providers import (
+    AudioMatch,
+    AudioRequest,
+    Catalog,
+    LibraryFile,
+    LibraryMatch,
+    PlatformAudio,
+    ProviderRegistry,
+    Reference,
+)
 from .providers.catalog import asset_available, read_catalog
 
 log = logging.getLogger(__name__)
@@ -16,9 +25,11 @@ LOOKUP_SECONDS = 3.0
 
 
 class AudioResolver:
-    def __init__(self, library: Library, providers: ProviderRegistry):
+    def __init__(self, library: Library, providers: ProviderRegistry, *, fetch_platform: bool = True):
         self.library = library
         self.providers = providers
+        # When disabled, only the authorized library is used and links stay pending.
+        self.fetch_platform = fetch_platform
         # A slow service must not consume the slots of the other platforms.
         self.slots: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(8))
 
@@ -46,6 +57,15 @@ class AudioResolver:
             and result.guild_id == catalog.guild_id
             and type(result.track_id) is int
             and 0 < result.track_id < 2**63
+        ):
+            return result
+        if (
+            type(result) is PlatformAudio
+            and self.fetch_platform
+            and type(result.guild_id) is int
+            and result.guild_id == catalog.guild_id
+            and type(result.reference) is Reference
+            and result.reference.key == platform
         ):
             return result
         return None
@@ -77,6 +97,8 @@ class AudioResolver:
                         continue
                     if isinstance(match, LibraryFile):
                         current[track_id] = replace(item, asset=match)
+                    elif isinstance(match, PlatformAudio):
+                        current[track_id] = replace(item, stream=match)
                     else:
                         target = self.library.track(guild, match.track_id)
                         current[track_id] = replace(item, path=target.path)

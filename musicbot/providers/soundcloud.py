@@ -1,9 +1,11 @@
 """SoundCloud public track references and unexpanded short links."""
 
 import re
+from pathlib import Path
 from urllib.parse import SplitResult
 
 from .base import Provider, Reference, TitleRequest, invalid_url
+from .remote import RemoteAudio, download
 
 
 class SoundCloudProvider(Provider):
@@ -47,3 +49,12 @@ class SoundCloudProvider(Provider):
         return TitleRequest(
             "https://soundcloud.com/oembed", {"url": ref.url, "format": "json"}, ("title",)
         )
+
+    def can_fetch(self, ref: Reference) -> bool:
+        # A short share link hides its target behind a redirect, which is never followed.
+        return not ref.source_id.startswith("short:")
+
+    async def fetch_audio(
+        self, ref: Reference, destination: Path, *, cancelled=None, client=None
+    ) -> RemoteAudio | None:
+        return await download(ref, ref.url, destination, cancelled=cancelled)

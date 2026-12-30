@@ -24,7 +24,7 @@ NAME = "演示.wav"
 def ingest(tmp_path):
     lib = Library(tmp_path)
     try:
-        yield Ingest(Settings(lib.root, metadata=False), lib, Mock(spec=[]))
+        yield Ingest(Settings(lib.root, metadata=False, fetch_platform=False), lib, Mock(spec=[]))
     finally:
         lib.close()
 

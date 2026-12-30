@@ -11,6 +11,25 @@
 
 `b23.tv` 和 `on.soundcloud.com` 的短链单独保存，标识为 `short:<分享码>`，不会访问重定向地址。长链和短链可分别指向同一份音频。
 
+## 从平台获取公开音频
+
+授权曲库里没有对应音频时，机器人可以直接抓取平台公开提供的音频。抓取只发生在轮到该曲播放的那一刻，不在匹配阶段，因此队列里其他歌曲不受影响，一个条目失败也不会卡住整队。
+
+| 平台 | 可获取的内容 |
+| --- | --- |
+| B站 | 公开视频的音频流，支持 `?p=` 分 P。 |
+| YouTube | 公开视频的音频流。 |
+| SoundCloud | 公开单曲的音频流。 |
+| Spotify | 仅官方 embed 页发布的约 30 秒预览片段。 |
+
+只获取公开内容。会员专享、付费、私密和 DRM 保护的内容不会被请求，也不使用任何登录、Cookie 或账号令牌。短链因为需要跟随跳转才能确定目标，所以不参与抓取。
+
+Spotify 没有公开的完整音轨，只有官方发布的短预览。预览不存在时该曲保持待绑定，其余歌曲照常播放。
+
+抓取到的文件先落在数据目录下的临时目录，再交给和上传完全相同的 FFmpeg 流程转码为 Opus，最终按内容哈希存入本服曲库。因此转码限制、单曲时长上限、文件大小上限、每服缓存额度都和上传的音频一视同仁。
+
+把 `FETCH_PLATFORM` 设为 `0` 可以关闭抓取，只使用授权曲库里的音频。
+
 ## 先用自有录音跑通
 
 不改代码也能试。使用 `/upload` 上传自己的录音并记下曲库编号，或者把有权播放的音频放在服务器专属目录。以下示例使用默认数据目录 `data`，把 `123456789` 换成 Discord 服务器 ID。配置了 `MUSIC_DATA_DIR` 时使用该目录。
@@ -43,21 +62,26 @@ data/
 
 ## 接口约定
 
-[注册表](../musicbot/providers/registry.py) 根据完整域名选择平台。平台类提供三个方法。
+[注册表](../musicbot/providers/registry.py) 根据完整域名选择平台。平台类提供这几个方法。
 
 | 方法 | 职责 |
 | --- | --- |
 | `parse(url, params) -> Reference` | 离线校验并规范化单曲链接。无效链接抛出 `ValueError`。用规范链接再解析一次应得到相同结果。 |
 | `title_request(ref) -> TitleRequest \| None` | 可选的公开标题查询。仅使用固定的 HTTPS 元数据端点。客户端只读取最多 64 KiB 的 JSON，不跟随跳转，超时 3.5 秒。设置 `FETCH_TITLES=0` 可关闭。 |
-| `async resolve_audio(request, catalog) -> AudioMatch \| None` | 按服务器和平台标识查找授权音频。默认调用 `catalog.lookup(request)`。找不到时返回 `None`。 |
+| `async resolve_audio(request, catalog) -> AudioMatch \| None` | 按服务器和平台标识查找授权音频。默认先调用 `catalog.lookup(request)`，找不到且平台能提供公开音频时返回平台抓取。 |
+| `can_fetch(ref) -> bool` | 该平台能否为此标识提供公开音频。默认 `False`。 |
+| `async fetch_audio(ref, destination, *, cancelled=None, client=None) -> RemoteAudio \| None` | 把公开音频下载到调用方提供的目录。没有公开音频时返回 `None`。 |
 
 `AudioRequest` 包含 `guild_id` 和 `ref`。后者提供 `key`、`platform`、`source_id`、规范化 `url` 和备用 `title`。请用 `(guild_id, ref.key, ref.source_id)` 做索引，避免不同服务器或平台之间混用歌曲。每批请求共享一份当前服务器的只读 `Catalog`。
 
-**返回值有三种。**
+**返回值有四种。**
 
 - `LibraryMatch(request.guild_id, track_id)` 指向已入库的本服歌曲。
 - `LibraryFile(request.guild_id, name)` 指向本服专用目录的一份授权文件。机器人检查归属、大小与文件类型，播放前用 FFmpeg 转码并预读 Opus。相同内容复用缓存，转码结果计入本服额度。
+- `PlatformAudio(request.guild_id, ref)` 表示可以从平台获取公开音频。播放前才下载，失败只跳过该曲。
 - `None` 保留待绑定状态。用户可以继续收藏链接，之后用 `/upload` 或 `/bind` 补齐。
+
+授权曲库始终优先于平台抓取。覆盖 `resolve_audio()` 时请保留这个顺序。
 
 例如，下面的类优先读取运维配置，再按已有授权录音的索引查找文件。示例中的字典只包含虚构数据。
 
@@ -84,8 +108,9 @@ class RecordingIndex(YouTubeProvider):
 
 - [Ingest](../musicbot/ingest.py) 负责单曲和标题。[AudioResolver](../musicbot/resolution.py) 为单曲、歌单和曲库列表统一匹配音频。显式上传或绑定优先，匹配不会改写数据库中的原链接、曲目编号和歌单顺序。
 - 同一批里的重复链接只查一次，重复点歌照常保留。每个平台最多同时查 8 条，整批匹配共享 3 秒期限，包含等待并发名额的时间。查询应使用可取消的异步调用，阻塞操作移到工作线程。不要吞掉 `CancelledError`。
-- 输出仅接受上述两类曲库引用。当前版本没有接入平台在线音频流。跨服引用、无效结果、查询异常或超时仅影响相关条目。整批都无法播放时会提示补齐音频。
-- `/library` 和 `/playlist show` 只匹配当前页。播放文件时，[播放器](../musicbot/player.py) 才调用 `Ingest.prepare_asset()`。切歌后迟到的结果不会插播。无需在平台模块里操作 Discord、FFmpeg 或队列。
+- 匹配阶段只判断能否获取，不下载。跨服引用、无效结果、查询异常或超时仅影响相关条目。整批都无法播放时会提示补齐音频。
+- `/library` 和 `/playlist show` 只匹配当前页。轮到该曲播放时，[播放器](../musicbot/player.py) 才调用 `Ingest.prepare_asset()` 或 `Ingest.prepare_stream()`。切歌后迟到的结果不会插播。无需在平台模块里操作 Discord、FFmpeg 或队列。
+- 平台抓取每服串行、全进程最多 4 个并发，单次抓取最多 180 秒。抓取失败、超时或被取消都只跳过该曲，其余歌曲照常播放。
 
 ## 离线验证
 
@@ -93,7 +118,7 @@ class RecordingIndex(YouTubeProvider):
 
 ```bash
 uv sync --locked --python 3.12
-.venv/bin/python -m pytest -q tests/test_providers.py tests/test_provider_files.py tests/test_commands.py tests/test_player.py
+.venv/bin/python -m pytest -q tests/test_providers.py tests/test_provider_files.py tests/test_platform_fetch.py tests/test_commands.py tests/test_player.py
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check musicbot scripts tests
 .venv/bin/ruff format --check musicbot scripts tests
