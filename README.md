@@ -1,0 +1,167 @@
+# Discord 听歌机器人
+
+加入普通语音频道，用 `/play` 点歌。不同 Discord 服务器可以同时播放，各自拥有独立的曲库、歌单和队列。播放结束、停止或暂停满 **20 分钟** 后，机器人默认自动离开。
+
+**音频由你提供。** B站、Spotify、YouTube 和 SoundCloud 的单曲链接可以混合收藏。首次播放前，请上传或导入你有权播放的文件，并将它绑定到相应链接。机器人不从这些平台抓取音频，也不绕过会员或地区限制。
+
+## 在自己的主机上运行
+
+### 1. 准备 Discord 应用
+
+在 [Discord Developer Portal](https://discord.com/developers/applications) 创建应用，进入 **Bot** 页面获取机器人令牌，在 **General Information** 查看 Application ID。请把令牌保存在本机的私有配置中，不要写入代码、Git 或邀请链接。
+
+使用 Discord 网关接收指令，请将 **Interactions Endpoint URL** 留空。无需启用特权 Intents。在安装设置中启用 **Guild Install**。选择 [OAuth2 授权范围](https://docs.discord.com/developers/topics/oauth2) `bot` 和 `applications.commands`，按下表授予[频道权限](https://docs.discord.com/developers/topics/permissions)。合计权限值为 `3165184`，无需管理员权限。
+
+| 使用位置 | 机器人需要的权限 |
+| --- | --- |
+| 发布播放卡片的文字频道 | 查看频道、发送消息、嵌入链接 |
+| 播放音乐的语音频道 | 查看频道、连接、说话 |
+
+用应用的安装链接邀请机器人，也可将下方的 `YOUR_APPLICATION_ID` 换成自己的应用 ID 并在浏览器打开。每个目标服务器都要邀请一次。
+
+```text
+https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot%20applications.commands&permissions=3165184&integration_type=0
+```
+
+### 2. 安装和配置
+
+以下命令适用于 macOS 和 Linux。先安装 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/) 与 FFmpeg。建议使用支持 `fd` 协议和 `libopus` 编码器的 FFmpeg 7 或 8。macOS 安装了 Homebrew 时可执行 `brew install git uv ffmpeg`。
+
+用运行服务的普通用户执行下列命令。项目依赖安装到本目录的 `.venv`。
+
+```bash
+umask 077
+mkdir -p "$HOME/Services"
+cd "$HOME/Services"
+git clone https://github.com/EthanWu2019/Discord-Music_Bot.git
+cd Discord-Music_Bot
+uv venv --python 3.12
+uv sync --frozen --no-dev
+cp .env.example .env
+chmod 600 .env
+```
+
+编辑 `.env`，把 **Bot 令牌** 填到 `DISCORD_TOKEN`。可选填同一应用的数字 `DISCORD_APPLICATION_ID`。不要把公钥或 Client Secret 填到令牌字段。已有配置时请保留原文件，不要再次复制模板。
+
+### 3. 启动并试音
+
+在仓库根目录执行离线检查，看到 `OK` 后启动前台进程。只有 `run` 会使用令牌登录 Discord。
+
+```bash
+.venv/bin/python -m musicbot check
+.venv/bin/python -m musicbot run
+```
+
+在 Discord 服务器的文字频道输入 `/help`。加入普通语音频道，在队列为空时执行 `/soundcheck`。听到两声短提示音后，用 `/play` 的 `audio` 选项上传一段有权播放的音频，执行 `/now` 和 `/queue` 检查播放状态。用 `/leave` 立即退出。
+
+如需单独保存配置，可在运行命令前执行 `export MUSIC_ENV_FILE="$HOME/.config/discord-music/bot.env"`。先在该位置放好配置文件，并将其权限设为 `600`。后台服务需要单独指定相同的环境变量。
+
+## 在 Discord 点歌
+
+在输入框选择斜杠指令，然后按提示填写选项。下方的 `#12` 代表曲库返回的歌曲编号，歌单里的 `position` 则是从 1 开始的排列序号。
+
+| 指令 | 操作 |
+| --- | --- |
+| `/play audio:文件` | 入库并播放。可用 `title` 指定歌名，或用 `query` 同时绑定单曲链接。 |
+| `/upload audio:文件 link:单曲链接` | 只入库。`link` 和 `title` 都可以省略。 |
+| `/library keyword:关键词` | 搜索本服务器曲库。省略关键词可查看最近入库的歌曲。 |
+| `/bind query:#12 link:单曲链接` | 将库内音频绑定到另一个平台链接，无需再次上传。 |
+| `/play query:#12` | 加入你的语音频道并排队。也可填写歌名或已绑定的链接。 |
+| `/now`、`/queue` | 查看当前歌曲和播放队列。 |
+| `/pause`、`/resume`、`/skip` | 暂停、继续、切到下一首。 |
+| `/shuffle`、`/clear` | 打乱或清空等待队列，保留当前歌曲。 |
+| `/stop`、`/leave` | 两者都停止并清空队列。前者留在频道等待点歌，后者立即退出。 |
+| `/help`、`/soundcheck` | 查看帮助或在空闲时试音。 |
+
+同一服务器一次只能使用一个普通语音频道。播放或暂停期间，请先加入机器人所在的频道再点歌或控制播放。空闲时在另一个频道点歌，机器人会移过去。每个服务器最多排队 200 首，包含当前歌曲。
+
+### 一起维护混合歌单
+
+1. `/playlist create name:夜间电台` 创建共享歌单。
+2. `/playlist add name:夜间电台 query:#12` 加入库内歌曲。其他成员也可以使用同一条指令，把 `query` 换成歌名或任一受支持平台的单曲链接。
+3. `/playlist list` 查看所有歌单，`/playlist show name:夜间电台` 查看歌曲和绑定状态。列表类指令可用 `page` 翻页，每页 10 项。
+4. 遇到「待绑定」，用 `/upload` 的 `link` 或 `/bind` 补齐音频。短链接不会自动展开，绑定时请使用收藏时的同一条短链接。
+5. `/playlist play name:夜间电台` 按顺序加入队列，跳过待绑定项。默认取前 200 条。可指定 `start:201 count:50` 选取第 201 至 250 首。
+
+歌单创建者或拥有「管理服务器」权限的成员可以用 `/playlist remove name:夜间电台 position:2` 移除第 2 首，或用 `/playlist delete name:夜间电台 confirm:夜间电台` 删除歌单。两种操作都会保留曲库文件。
+
+### 从主机导入音频
+
+**先停止服务。** 在 Discord 客户端开启开发者模式，右键目标服务器并复制服务器 ID。将下面的 `YOUR_NUMERIC_GUILD_ID` 换成该数字，填写自己的文件路径和单曲链接。`--title` 和 `--link` 可省略。
+
+```bash
+.venv/bin/python -m musicbot import \
+  --guild YOUR_NUMERIC_GUILD_ID \
+  --file "/path/to/audio.flac" \
+  --title "我的录音" \
+  --link "对应的单曲链接"
+```
+
+导入命令和后台进程应使用同一份配置和数据目录。看到「已导入」及歌曲编号后，重新启动服务，在该服务器执行 `/library` 确认，再用 `/play` 点歌。
+
+## 后台运行
+
+用 `Ctrl+C` 停止前台进程，再选用下列一种方式。一个机器人令牌只启动一个实例。
+
+### macOS
+
+在仓库根目录执行 `.venv/bin/python scripts/launch_agent.py install` 安装并启动当前用户的登录启动项。默认从仓库读取 `.env`。使用外置配置时，在安装命令末尾追加 `--env-file "$MUSIC_ENV_FILE"`。启动输出位于 `logs/`，运行日志默认位于 `data/logs/bot.log`。
+
+| 操作 | 命令 |
+| --- | --- |
+| 查询 | `.venv/bin/python scripts/launch_agent.py status` |
+| 启动 | `.venv/bin/python scripts/launch_agent.py start` |
+| 停止 | `.venv/bin/python scripts/launch_agent.py stop` |
+| 重启 | `.venv/bin/python scripts/launch_agent.py restart` |
+| 卸载启动项 | `.venv/bin/python scripts/launch_agent.py uninstall` |
+
+### Linux
+
+以运行机器人的普通用户执行 `mkdir -p ~/.config/systemd/user`，再创建 `~/.config/systemd/user/discord-music.service`。以下[用户服务](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)示例假设仓库位于该用户的 `~/Services/Discord-Music_Bot`。如果安装在别处，请同步修改两个路径。运行用户需要能读取配置、执行 Python 和 FFmpeg、写入数据目录。
+
+```ini
+[Unit]
+Description=Discord voice playback
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Services/Discord-Music_Bot
+ExecStart=%h/Services/Discord-Music_Bot/.venv/bin/python -m musicbot run
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# 使用外置配置时，取消下一行注释并核对路径
+# Environment=MUSIC_ENV_FILE=%h/.config/discord-music/bot.env
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now discord-music.service
+systemctl --user status discord-music.service
+journalctl --user -u discord-music.service -n 50
+```
+
+日常管理可用 `systemctl --user start discord-music.service`，将 `start` 换成 `stop` 或 `restart` 即可停止或重启。需要开机后无需登录也能运行时，可为服务用户[开启 lingering](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)，执行 `loginctl enable-linger "$USER"`。
+
+## 配置与维护
+
+修改配置后重启服务。单个附件上限为 100 MiB，同时受 Discord 实际上传限制约束。
+
+| 配置项 | 默认值 | 用途 |
+| --- | --- | --- |
+| `IDLE_SECONDS` | `1200` | 队列播完、停止或持续暂停后自动退出的秒数。 |
+| `BUFFER_SECONDS` | `8` | 本地音频预读秒数。主机到 Discord 的网络中断仍可能影响收听。 |
+| `MAX_TRACK_SECONDS` | `1200` | 单首音频最大时长，单位为秒。 |
+| `GUILD_STORAGE_MB` | `1024` | 每个服务器的音频存储额度，单位为 MiB。 |
+| `MUSIC_DATA_DIR` | `./data` | 曲库、歌单和音频目录。可使用独立的绝对路径。 |
+| `FETCH_TITLES` | `1` | 尝试查询公开标题。设为 `0` 可关闭。 |
+
+- **更新与备份**　停止服务，备份整个数据目录和私有配置。执行 `git pull --ff-only`、`uv sync --frozen --no-dev` 和 `.venv/bin/python -m musicbot check`，通过后重新启动。曲库和歌单会保留，当前播放队列不会跨重启保留。
+- **查看日志**　运行日志保存在数据目录下的 `logs/bot.log`。默认可执行 `tail -n 50 data/logs/bot.log` 查看近期记录。
+- **看不到指令**　确认已安装到目标服务器，成员有「使用应用程序命令」权限。检查服务日志中是否有登录或同步错误。
+- **机器人在线但听不到声音**　检查频道覆盖权限、服务器静音状态、主机的出站 UDP 和 FFmpeg 检查结果，再在空闲频道执行 `/soundcheck`。

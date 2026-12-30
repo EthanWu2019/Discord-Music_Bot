@@ -1,0 +1,27 @@
+name: Verify
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: "0.11.21"
+      - name: Install audio tools and locked dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y ffmpeg
+          uv sync --locked --python 3.12
+      - name: Lint and run offline integration tests
+        run: |
+          .venv/bin/ruff check musicbot scripts tests
+          .venv/bin/ruff format --check musicbot scripts tests
+          .venv/bin/python -m musicbot check
+          .venv/bin/pytest -q
