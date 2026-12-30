@@ -19,6 +19,8 @@ from typing import BinaryIO
 import discord
 from discord.oggparse import OggError, OggPage
 
+from .providers.cache import verify_folder
+
 MAX_INPUT_BYTES = 100 * 1024**2
 _FORMATS = "mp3,aac,wav,flac,aiff,ogg,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm"
 _RATE = 48_000
@@ -164,6 +166,7 @@ def transcode(
     max_storage_mb: int = 1024,
     before_publish=None,
     cache: str = "audio",
+    evict=None,
 ) -> Path:
     """Blocking. Validate and atomically publish an upload inside this guild's cache.
 
@@ -174,14 +177,20 @@ def transcode(
     ``cache`` selects the cache tree. Uploaded audio lives in "audio" and is never
     removed automatically. Platform audio lives in "platform", which holds only
     reproducible downloads and has its own budget.
+
+    ``evict`` is an optional callable that makes room in the cache. It is called
+    inside the publish lock, with the size of the new file and the size of the entry
+    that is replaced. It is only called when the cache would not fit otherwise.
     """
     if not isinstance(guild, int) or guild <= 0 or max_seconds <= 0 or max_storage_mb <= 0:
         raise ValueError("服务器或音频限制无效。")
     if not isinstance(cache, str) or not cache.isalnum():
         raise ValueError("缓存目录无效。")
     folder = root.resolve() / cache / str(guild)
-    if folder.parent.is_symlink() or folder.is_symlink():
-        raise ValueError("音频库不允许使用符号链接。")
+    # The layout is verified before anything is listed, written or removed. A
+    # symbolic link here could point the cache at the uploaded library.
+    verify_folder(folder, root=root.resolve(), create=True)
+    limit_bytes = max_storage_mb * 1024**2
     temp = None
     try:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -204,14 +213,25 @@ def transcode(
                 temp = Path(dst.name)
                 _encode(upload, dst, max_seconds)
         _validate(temp, max_seconds)
-        # The request may have been superseded while the audio was encoded.
-        if before_publish is not None and not before_publish():
-            raise ValueError("已取消。")
         # Encode outside the lock. Only the final quota check and rename are serialized.
         with _CACHE_LOCK:
+            # The request is checked again inside the lock, so a request that was
+            # superseded while it waited for the lock never publishes anything.
+            if before_publish is not None and not before_publish():
+                raise ValueError("已取消。")
+            new_size = temp.stat().st_size
+            replaced = target.stat().st_size if target.is_file() else 0
             used = sum(p.stat().st_size for p in folder.glob("*.opus") if p != target)
-            if used + temp.stat().st_size > max_storage_mb * 1024**2:
-                raise ValueError("本服务器音频库空间不足，请联系管理员。")
+            if used + new_size > limit_bytes:
+                if evict is None:
+                    raise ValueError("本服务器音频库空间不足，请联系管理员。")
+                # Make room for the new entry. Entries that are still referenced by a
+                # track are never removed, and a single file that does not fit is
+                # refused instead of emptying the cache.
+                evict(new_size, replaced)
+                used = sum(p.stat().st_size for p in folder.glob("*.opus") if p != target)
+                if used + new_size > limit_bytes:
+                    raise ValueError("本服务器音频库空间不足，请联系管理员。")
             os.replace(temp, target)
         return target
     except (OSError, OggError) as exc:

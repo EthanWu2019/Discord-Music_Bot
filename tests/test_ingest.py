@@ -213,7 +213,7 @@ async def test_placeholder_binding_and_conflicts_clean_unclaimed_files(tmp_path,
         Response(alternate),
         Response(alternate),
     )
-    service = Ingest(Settings(root=tmp_path, fetch_platform=False), library, http)
+    service = Ingest(Settings(root=tmp_path), library, http)
     ref = await service.reference(7, YT)
     assert ref.path is None and ref.title == "Reference"
     library.create(7, "shared", 1)
@@ -240,7 +240,7 @@ async def test_placeholder_binding_and_conflicts_clean_unclaimed_files(tmp_path,
 
 async def test_disabled_metadata_and_low_disk_do_not_make_requests(tmp_path, library, monkeypatch):
     http = session()
-    service = Ingest(Settings(root=tmp_path, metadata=False, fetch_platform=False), library, http)
+    service = Ingest(Settings(root=tmp_path, metadata=False), library, http)
     ref = await service.reference(2, YT)
     assert ref.path is None and ref.platform == "YouTube"
     monkeypatch.setattr(ingest.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
@@ -251,7 +251,7 @@ async def test_disabled_metadata_and_low_disk_do_not_make_requests(tmp_path, lib
 
 async def test_soundcheck_is_short_reusable_and_separate_from_library(tmp_path, library):
     http = session()
-    service = Ingest(Settings(root=tmp_path, fetch_platform=False), library, http)
+    service = Ingest(Settings(root=tmp_path), library, http)
     track = await service.soundcheck(5)
     assert track.id == 0 and track.url is None
     assert track.path.parent == tmp_path.resolve() / "soundcheck" / "audio" / "5"

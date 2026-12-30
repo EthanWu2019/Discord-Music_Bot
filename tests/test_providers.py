@@ -62,9 +62,7 @@ def service(lib, resolver=None):
 
         registry = ProviderRegistry([Stub(), DEFAULT_PROVIDERS.get("spotify")])
     http = Mock(spec=[])
-    return Ingest(
-        Settings(lib.root, metadata=False, fetch_platform=False), lib, http, providers=registry
-    )
+    return Ingest(Settings(lib.root, metadata=False), lib, http, providers=registry)
 
 
 @pytest.mark.parametrize(
@@ -342,10 +340,7 @@ async def test_broken_metadata_provider_does_not_block_authorized_match(library)
     track = register(library)
     mapping(library, {YT: track.id})
     ingest = Ingest(
-        Settings(library.root, fetch_platform=False),
-        library,
-        Mock(spec=[]),
-        providers=ProviderRegistry([BrokenTitle()]),
+        Settings(library.root), library, Mock(spec=[]), providers=ProviderRegistry([BrokenTitle()])
     )
     assert (await ingest.reference(GUILD, YT)).path == track.path
 
@@ -359,7 +354,5 @@ async def test_broken_link_parser_does_not_break_other_catalog_rows(library):
     mapping(library, {YT: audio.id, SP: audio.id})
     refs = [library.resolve(GUILD, url) for url in (YT, SP)]
     providers = ProviderRegistry([BrokenParser(), DEFAULT_PROVIDERS.get("spotify")])
-    ingest = Ingest(
-        Settings(library.root, fetch_platform=False), library, Mock(spec=[]), providers=providers
-    )
+    ingest = Ingest(Settings(library.root), library, Mock(spec=[]), providers=providers)
     assert await ingest.playable(GUILD, refs) == [refs[0], replace(refs[1], path=audio.path)]

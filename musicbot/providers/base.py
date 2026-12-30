@@ -52,7 +52,15 @@ class LibraryFile:
 
 
 class RemoteAudioError(ValueError):
-    """The platform offered no playable public audio for this reference."""
+    """The platform offered no playable public audio for this reference.
+
+    This is a lasting answer. A temporary failure must not raise this, so the bot
+    does not remember a track as unavailable because the network hiccuped.
+    """
+
+
+class RemoteAudioTemporary(RemoteAudioError):
+    """The platform could not answer right now. The track may work later."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +115,7 @@ class Provider(ABC):
         found = catalog.lookup(request)
         if found is not None:
             return found
-        if self.can_fetch(request.ref):
+        if self.can_fetch_for(request.ref, request.guild_id):
             return PlatformAudio(request.guild_id, request.ref)
         return None
 
@@ -115,9 +123,27 @@ class Provider(ABC):
         """Whether this platform can serve public audio for this reference."""
         return False
 
+    def can_fetch_for(self, ref: Reference, guild_id: int) -> bool:
+        """Whether this platform can serve public audio for this guild.
+
+        What one guild learned about a track says nothing about another, so a platform
+        that remembers per guild answers here.
+        """
+        if not self.can_fetch(ref):
+            return False
+        return True
+
     def remember(self, ref: Reference, available: bool) -> None:
-        """Record what a previous attempt found, so the status stays honest."""
+        """Record what a previous attempt found, so the status stays honest.
+
+        Only a confirmed answer may be remembered. A temporary failure must not mark a
+        track as unavailable.
+        """
         return None
+
+    def remember_for(self, ref: Reference, available: bool, guild_id: int) -> None:
+        """Record what a previous attempt found for this guild."""
+        self.remember(ref, available)
 
     async def fetch_audio(
         self,

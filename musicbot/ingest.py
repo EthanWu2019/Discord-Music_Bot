@@ -216,9 +216,11 @@ class Ingest:
                 except asyncio.CancelledError:
                     raise
                 if fetched is None:
-                    provider.remember(reference, False)
+                    # The platform answered that it has no public audio for this
+                    # track. Only that answer is remembered, and only for this guild.
+                    provider.remember_for(reference, False, guild)
                     raise ValueError("该平台没有提供可播放的公开音频。")
-                provider.remember(reference, True)
+                provider.remember_for(reference, True, guild)
                 # The provider must answer for the reference it was asked about and
                 # must stay inside the directory it was given.
                 if fetched.reference != reference:
@@ -243,10 +245,15 @@ class Ingest:
                 # The transcoder reads a verified descriptor of a local regular file.
                 # The request is checked again right before the cache entry is put in
                 # place, so a superseded request never adds one.
-                # Make room in the platform cache first. Only entries that the bot
-                # can download again are removed, never the uploaded library.
+                # Making room happens inside the publish lock and only when the cache
+                # would not fit otherwise. Platform entries can always be downloaded
+                # again, so only this cache is touched.
                 platform_folder = root / "platform" / str(guild)
-                prune(platform_folder, self.settings.platform_storage_mb)
+                limit_bytes = self.settings.platform_storage_mb * 1024**2
+
+                def evict(new_size: int, replaced: int) -> None:
+                    prune(platform_folder, limit_bytes, needed_bytes=new_size, root=root)
+
                 path = await asyncio.to_thread(
                     transcode,
                     source,
@@ -256,6 +263,7 @@ class Ingest:
                     max_storage_mb=self.settings.platform_storage_mb,
                     before_publish=(None if cancelled is None else (lambda: not cancelled())),
                     cache="platform",
+                    evict=evict,
                 )
                 if cancelled is not None and cancelled():
                     # The audio was cached but is no longer wanted. Keep the cache entry

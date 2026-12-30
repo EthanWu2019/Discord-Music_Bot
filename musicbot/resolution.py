@@ -65,7 +65,9 @@ class AudioResolver:
             and type(result.guild_id) is int
             and result.guild_id == catalog.guild_id
             and type(result.reference) is Reference
-            and result.reference.key == platform
+            # The full normalised reference must match. A provider that answers for
+            # another track of the same platform must not be accepted here.
+            and result.reference == ref
         ):
             return result
         return None
@@ -73,6 +75,7 @@ class AudioResolver:
     async def batch(self, guild: int, tracks: list[Track]) -> list[Track]:
         current: dict[int, Track] = {}
         urls: dict[str, int] = {}
+        originals: dict[int, Track] = {t.id: t for t in tracks}
         for track in tracks:
             if track.id in current:
                 continue
@@ -92,20 +95,30 @@ class AudioResolver:
             matches = await asyncio.gather(*(self._match(url, catalog, deadline) for url in urls))
             for track_id, match in zip(urls.values(), matches, strict=True):
                 # An explicit upload or bind could have finished during the lookup.
+                # The snapshot of this very track is the base for the result, so a
+                # record that disappears never lets a neighbour take its place.
+                snapshot = originals.get(track_id)
+                if snapshot is None:
+                    continue
                 try:
                     item = self.library.track(guild, track_id)
-                    current[track_id] = item
-                    if item.path or match is None:
-                        continue
-                    if isinstance(match, LibraryFile):
-                        current[track_id] = replace(item, asset=match)
-                    elif isinstance(match, PlatformAudio):
-                        current[track_id] = replace(item, stream=match)
-                    else:
-                        target = self.library.track(guild, match.track_id)
-                        current[track_id] = replace(item, path=target.path)
                 except ValueError:
-                    # The record disappeared or belongs to another guild.
-                    current[track_id] = replace(item, path=None, asset=None, stream=None)
+                    # The record disappeared or belongs to another guild. This entry
+                    # keeps its own identity and loses only its media references.
+                    current[track_id] = replace(snapshot, path=None, asset=None, stream=None)
                     continue
+                current[track_id] = item
+                if item.path or match is None:
+                    continue
+                if isinstance(match, LibraryFile):
+                    current[track_id] = replace(item, asset=match)
+                elif isinstance(match, PlatformAudio):
+                    current[track_id] = replace(item, stream=match)
+                else:
+                    try:
+                        target = self.library.track(guild, match.track_id)
+                    except ValueError:
+                        current[track_id] = replace(snapshot, path=None, asset=None, stream=None)
+                        continue
+                    current[track_id] = replace(item, path=target.path)
         return [current[t.id] for t in tracks]

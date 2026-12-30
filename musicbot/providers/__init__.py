@@ -10,6 +10,7 @@ from .base import (
     Provider,
     Reference,
     RemoteAudioError,
+    RemoteAudioTemporary,
     TitleRequest,
 )
 from .registry import DEFAULT_PROVIDERS, ProviderRegistry, parse_reference
@@ -26,6 +27,7 @@ __all__ = [
     "ProviderRegistry",
     "Reference",
     "RemoteAudioError",
+    "RemoteAudioTemporary",
     "TitleRequest",
     "parse_reference",
 ]

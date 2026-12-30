@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .base import Reference, RemoteAudioError
+from .base import Reference, RemoteAudioError, RemoteAudioTemporary
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +37,8 @@ RETRIES = 2
 FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
 # The stem of the produced file. The extractor appends the container extension.
 STEM = "audio"
+# The message the user sees when the platform cannot answer right now.
+TEMPORARY_MESSAGE = "平台暂时无法提供该音频，请稍后重试。"
 # How many extractions may really run at the same time. This counts running workers,
 # not waiting coroutines, so a cancelled request keeps its slot until the worker it
 # started has stopped.
@@ -109,7 +111,7 @@ def _explain(error: BaseException) -> str:
         return "该内容在当前地区不可用。"
     if isinstance(error, UnavailableVideoError):
         # The platform is rate limiting or temporarily refusing the request.
-        return "平台暂时无法提供该音频，请稍后重试。"
+        return TEMPORARY_MESSAGE
     return "平台未提供可播放的公开音频。"
 
 
@@ -131,19 +133,23 @@ class _Workspace:
     """Owns the working directory of one extraction.
 
     A worker that outlives its caller is moved aside, so it can no longer publish
-    into the directory the caller inspects. The moved copy is removed once the
-    worker has stopped.
+    into the directory the caller inspects. The moved copy is removed once.
+
+    The worker finishing and the caller cancelling may happen in either order, so
+    both sides take the same lock and the directory is cleaned exactly once.
     """
 
     def __init__(self, directory: Path):
         self.directory = directory
         self._lock = threading.Lock()
         self._aside: Path | None = None
+        self._finished = False
 
     def quarantine(self) -> None:
         """Move the directory aside so no further write can reach the caller's copy."""
         with self._lock:
-            if self._aside is not None:
+            if self._finished or self._aside is not None:
+                # The worker already stopped. There is nothing left to move aside.
                 return
             aside = self.directory.parent / f".quarantine-{self.directory.name}"
             shutil.rmtree(aside, ignore_errors=True)
@@ -156,6 +162,7 @@ class _Workspace:
     def release(self) -> None:
         """Remove the moved copy. Called when the worker has stopped."""
         with self._lock:
+            self._finished = True
             aside = self._aside
             self._aside = None
         if aside is not None:
@@ -217,6 +224,11 @@ def _take_slot(cancelled) -> bool:
     """Wait for a real slot. Give up when the request is no longer wanted."""
     while True:
         if _SLOTS.acquire(timeout=SLOT_WAIT_SECONDS):
+            # The slot is held now. Check once more before any work starts, so a
+            # request that timed out while it was waiting never begins.
+            if cancelled is not None and cancelled():
+                _SLOTS.release()
+                return False
             return True
         if cancelled is not None and cancelled():
             return False
@@ -246,7 +258,7 @@ async def download(
 
     def worker() -> None:
         if not _take_slot(cancelled):
-            loop.call_soon_threadsafe(_settle, future, RemoteAudioError("已取消。"), None)
+            loop.call_soon_threadsafe(_settle, future, RemoteAudioTemporary("已取消。"), None)
             workspace.release()
             return
         try:
@@ -277,7 +289,10 @@ async def download(
         if isinstance(exc, DownloadCancelled):
             # The request was superseded. This is a normal outcome, not a failure.
             log.info("Platform fetch cancelled for %s", reference.key)
-            raise RemoteAudioError("已取消。") from exc
+            raise RemoteAudioTemporary("已取消。") from exc
         # Extractor errors can carry signed media URLs. Never log the message.
         log.warning("Platform fetch failed for %s (%s)", reference.key, type(exc).__name__)
-        raise RemoteAudioError(reasons[-1] if reasons else _explain(exc)) from exc
+        message = reasons[-1] if reasons else _explain(exc)
+        if message == TEMPORARY_MESSAGE:
+            raise RemoteAudioTemporary(message) from exc
+        raise RemoteAudioError(message) from exc

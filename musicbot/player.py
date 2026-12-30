@@ -24,6 +24,28 @@ log = logging.getLogger(__name__)
 Notify = Callable[[str], Awaitable[None]]
 
 
+def _safe_reason(error: Exception | None) -> str:
+    """The message a user may see about a failed preparation.
+
+    Only the messages this application wrote itself are shown. An exception from a
+    platform may carry a signed address or a credential, so it is never passed on.
+    """
+    if error is None:
+        return ""
+    from .providers.base import RemoteAudioError
+
+    if isinstance(error, RemoteAudioError):
+        message = str(error).strip()
+        # A cancelled request is not worth a message. The queue moved on.
+        if message.startswith("已取消"):
+            return ""
+        # A message this application produced is a fixed sentence. Anything else is
+        # dropped rather than shown.
+        if message and len(message) <= 60 and "\n" not in message and "://" not in message:
+            return f"{message}，"
+    return ""
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class _Request:
     # Identity (not track ID) distinguishes repeated songs and late audio callbacks.
@@ -266,7 +288,11 @@ class PlayerManager:
                 item.track.id,
                 type(error).__name__ if error else "disconnected",
             )
-            self._spawn(self._notify(item, f"歌曲 #{item.track.id} 播放失败，已跳过。"))
+            reason = _safe_reason(error)
+            if reason:
+                self._spawn(self._notify(item, f"歌曲 #{item.track.id} {reason}已跳过。"))
+            else:
+                self._spawn(self._notify(item, f"歌曲 #{item.track.id} 播放失败，已跳过。"))
         self._advance(session)
 
     @staticmethod
