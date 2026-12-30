@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .providers import DEFAULT_PROVIDERS, LibraryFile, PlatformAudio, ProviderRegistry
+from .providers.registry import looks_like_link
 
 
 @dataclass(frozen=True)
@@ -191,7 +192,7 @@ class Library:
             if len(query) > 20:
                 raise ValueError("无效的歌曲编号。")
             return self.track(guild, int(query[1:]))
-        if "://" in query:
+        if looks_like_link(query):
             platform, url, title = normalize_url(query, providers=self.providers)
             with self._write():
                 self.db.execute(

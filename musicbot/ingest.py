@@ -12,6 +12,7 @@ import struct
 import tempfile
 import threading
 import wave
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
@@ -31,7 +32,9 @@ from .providers import (
 )
 from .providers.cache import sweep_stale
 from .providers.catalog import open_asset
+from .providers.registry import looks_like_link
 from .resolution import AudioResolver
+from .spotify_search import SearchUnavailable, SpotifySearch
 
 log = logging.getLogger(__name__)
 # A platform download is slower than a local file. It gets its own budget.
@@ -142,12 +145,52 @@ class Ingest:
         self.settings = settings
         self.lib = library
         self.http = http
+        self.spotify = SpotifySearch(settings, http)
         self.workers = asyncio.Semaphore(2)
         # Platform downloads are slower and heavier than a local file open.
         self.fetches = asyncio.Semaphore(FETCH_SLOTS)
         self.locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         # A previous run may have left a download directory behind.
         sweep_stale(self.settings.root, STALE_SECONDS)
+
+    async def play_request(self, guild: int, query: str) -> Track:
+        """Route only submitted /play names to Spotify. Keep links and IDs local."""
+        text = query.strip()
+        if looks_like_link(text) or re.fullmatch(r"#[0-9]+", text):
+            # A valid web share already supplied a display title. Never store
+            # its untrusted label or overwrite the name of a bound local file.
+            if text.startswith("【"):
+                track = self.lib.resolve(guild, text)
+                (resolved,) = await self.playable(guild, [track])
+                if (
+                    track.url
+                    and not track.path
+                    and track.title == self.providers.parse(track.url).title
+                ):
+                    label = " ".join(text[1:].rpartition("】")[0].replace("\x00", "").split())[:160]
+                    if label:
+                        return replace(resolved, title=label)
+                return resolved
+            return await self.reference(guild, text)
+
+        if not 0 < len(text) <= 160 or not text.isprintable():
+            raise ValueError("请输入 1 至 160 个字符的歌名或单曲链接。")
+        try:
+            hit = await self.spotify.first(text)
+        except SearchUnavailable:
+            if not self.lib.search(guild, text, 1):
+                raise
+            hit = None
+        if hit is None:
+            if self.lib.search(guild, text, 1):
+                return await self.reference(guild, text)
+            raise SearchUnavailable("没有找到这首歌，请补充歌手名或直接粘贴单曲链接。")
+
+        track = self.lib.resolve(guild, hit.url)
+        if not track.path and track.title == self.providers.parse(hit.url).title:
+            track = self.lib.set_reference_title(guild, track.id, hit.title)
+        (resolved,) = await self.playable(guild, [track])
+        return resolved
 
     async def reference(self, guild: int, query: str) -> Track:
         track = self.lib.resolve(guild, query)

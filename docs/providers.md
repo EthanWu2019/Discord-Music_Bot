@@ -11,6 +11,28 @@
 
 `b23.tv` 和 `on.soundcloud.com` 的短链单独保存，标识为 `short:<分享码>`，不会访问重定向地址。长链和短链可分别指向同一份音频。
 
+## 解析点歌输入
+
+选中 `/play` 后，直接在必填的「歌名或链接」一格输入内容。以下输入只定位一首歌曲。
+
+| 输入示例 | 识别结果 |
+| --- | --- |
+| `【现场版】 https://www.bilibili.com/video/BV1234abcdEF/?share_source=copy_web&p=2` | 识别第 2 P，丢弃分享跟踪参数。分享标题可用于本次显示，不会改写已保存的曲名。 |
+| `www.youtube.com/watch?list=example&v=a_12-bCDEfg&index=2&t=60s` | 识别地址栏中的视频 ID，和 `https://youtu.be/a_12-bCDEfg` 对应同一条记录。不会导入整个播放列表或跳到指定时间。 |
+| `#12` | 直接从本服曲库取第 12 号条目。 |
+
+每次只接受一个明确的单曲链接。多个网址、重复的视频 ID 参数或无法识别的网址会被拒绝。附带 `audio` 时，第一格可以填歌名、填用于绑定的链接，或选择「上传本地音频」以沿用文件名。
+
+### Spotify 歌名搜索
+
+只有提交 `/play` 的纯歌名时才会调用 [Spotify 搜索模块](../musicbot/spotify_search.py)。自动补全、本服编号、附件和单曲链接均不触发歌名搜索。`/playlist add` 仍按本服歌名、编号或链接入库。
+
+在服务读取的私有 `.env` 或 `MUSIC_ENV_FILE` 指向的文件中填写 `SPOTIFY_CLIENT_ID` 与 `SPOTIFY_CLIENT_SECRET`，保存后重启。凭据来自同一个 Spotify 应用，使用官方 [Client Credentials 流程](https://developer.spotify.com/documentation/web-api/tutorials/client-credentials-flow)。应用访问令牌只缓存在进程内。`SPOTIFY_MARKET` 接受两字母地区代码，默认 `US`。
+
+搜索最多请求 5 个单曲候选，按返回顺序取第一个符合条件的条目。机器人从单曲 ID 构造规范链接，用曲名和歌手作显示标题，再走已有的曲库匹配流程。搜索权限只用于元数据，不能解锁音频或延长预览。`FETCH_TITLES` 控制链接的标题查询，`FETCH_PLATFORM` 控制平台音频获取，这两项与歌名搜索独立。
+
+未配置凭据、查询失败或搜索无结果时，会回到本服曲库查找同名或包含该名称的歌曲。若有多个匹配项且无法唯一确定，请选曲库编号。若本服也没有匹配项，机器人会显示「在 Spotify 搜索」按钮，用户可在网页找到单曲后粘贴链接。
+
 ## 从平台获取公开音频
 
 授权曲库里没有对应音频时，机器人可以直接抓取平台公开提供的音频。抓取只发生在轮到该曲播放的那一刻，不在匹配阶段，因此队列里其他歌曲不受影响，一个条目失败也不会卡住整队。
@@ -64,7 +86,7 @@ data/
 
 - 数字 `12` 对应本服务器 `/library` 里的 `#12`，必须是已有音频的曲目。多个链接可以共用它。
 - `file` 是专属目录内的文件名。仅放入允许该服务器成员收听的文件。支持 WAV、FLAC、MP3、M4A、Opus 等格式。单文件上限 100 MiB。不能填写 URL、子目录、绝对路径、隐藏文件或符号链接。
-- 用 `/play query:单曲链接` 或 `/playlist add` 验证。只想离线测试时，按下方命令运行测试套件，无需 Discord 令牌。
+- 用 `/play` 的「歌名或链接」一格粘贴对应的单曲链接，或用 `/playlist add` 验证。只想离线测试时，按下方命令运行测试套件，无需 Discord 令牌。
 - 修改映射后下次查询生效，无需重启。已入队的歌曲保留入队时的选择。文件模式在轮到该曲时重新打开源文件，文件已移除就跳过。已开始播放的歌曲可用 `/skip` 停止。
 - 目录和索引保存在私有数据目录。不要把真实曲库、服务器配置或凭据提交到公开仓库。
 
@@ -126,6 +148,23 @@ class RecordingIndex(YouTubeProvider):
 - 单次请求进入准备流程后，等待平台响应的时限为 180 秒。每个机器人实例最多同时准备 4 个平台请求。阻塞式后台任务另有全进程 4 个名额，超时后仍在运行的线程直到退出才归还名额。已过期的等待者不能开始新的工作。
 - 每次请求使用独立的临时目录。转码开始后若发生取消，输入文件会保留到编码线程退出。发布时在锁内按替换后的实际用量计算空间，单首超过额度直接拒绝。需要回收空间时，先暂存最旧的平台缓存，取消或替换失败时恢复。上传库不参与自动回收。
 
+## 首播耗时
+
+在数据目录的 `logs/bot.log` 中查看 `Play request` 和 `Playback startup`。前者记录 `/play` 入队前的 `lookup_ms`，包括本次查歌、解析或处理附件所用的时间。后者在成功把音频交给 Discord 播放器时记录下表各阶段，单位为毫秒。音频准备失败时，`Playback preparation failed` 单独记录加入频道、排队和准备音频的耗时。
+
+| 字段 | 计时范围 |
+| --- | --- |
+| `admission_ms` | 进入播放器到开始连接语音频道前的校验和等待。 |
+| `join_ms` | 加入或移动语音频道。复用现有连接时为 0，同批歌单只计入第一首。 |
+| `queue_ms` | 从入队到开始准备本曲，可能包括前面几首歌的播放时间。 |
+| `prepare_ms` | 准备本曲音频，包括按需读取来源和转码。 |
+| `prefetch_wait_ms`、`prefetch_ms` | 分别是等待本服预读任务空闲和预读本地 Opus 包的时间。 |
+| `ready_ms` | 预读完成后仍需等待语音连接就绪的时间。 |
+| `handoff_ms` | 从确认就绪到调用本地 Discord 播放器并返回。 |
+| `total_ms` | 上述阶段之和。包含排队，不含 `lookup_ms`、网络传输和收听端播放延迟。 |
+
+首次尝试标为 `retry=0`。连接中断后重试会重新计时，标为 `retry=1`。排查首播时可在空队列中单独点一首，先看 `prepare_ms`、`join_ms` 和 `ready_ms`。默认预读 8 秒音频指预读的内容长度，读取本地文件通常无需等待 8 秒。新连接的 400 毫秒稳定等待可与音频准备重叠，前提是语音连接和会话保持就绪且未切换。
+
 ## 离线验证
 
 在仓库根目录安装开发依赖，再运行下面的命令。测试使用临时曲库、模拟请求和本地生成的测试信号。
@@ -133,6 +172,7 @@ class RecordingIndex(YouTubeProvider):
 ```bash
 uv sync --locked --python 3.12
 .venv/bin/python -m pytest -q tests/test_providers.py tests/test_provider_files.py tests/test_platform_fetch.py tests/test_commands.py tests/test_player.py
+.venv/bin/python -m pytest -q tests/test_play_input.py tests/test_shared_links.py tests/test_spotify_search.py tests/test_startup_timing.py
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check musicbot scripts tests
 .venv/bin/ruff format --check musicbot scripts tests

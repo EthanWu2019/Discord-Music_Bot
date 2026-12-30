@@ -1,6 +1,6 @@
 # Discord 听歌机器人
 
-加入普通语音频道，用 `/play` 点歌。不同 Discord 服务器可以同时播放，各自拥有独立的曲库、歌单和队列。播放结束、停止或暂停满 **20 分钟** 后，机器人默认自动离开。
+加入普通语音频道，选中 `/play` 后直接粘贴单曲链接或输入歌名。不同 Discord 服务器可以同时播放，各自拥有独立的曲库、歌单和队列。播放结束、停止或暂停满 **20 分钟** 后，机器人默认自动离开。
 
 B站、Spotify、YouTube 和 SoundCloud 的单曲链接可以混合收藏。播放时使用你上传、导入或通过[音源接口](docs/providers.md)匹配的授权音频。授权曲库里没有对应音频时，可以开启从平台获取公开音频：B站、YouTube 和 SoundCloud 的公开音轨，以及 Spotify 官方 embed 页发布的短预览。该能力**默认关闭**，开启方式见[音源接口](docs/providers.md)。
 
@@ -43,6 +43,10 @@ chmod 600 .env
 
 编辑 `.env`，把 **Bot 令牌** 填到 `DISCORD_TOKEN`。可选填同一应用的数字 `DISCORD_APPLICATION_ID`。不要把公钥或 Client Secret 填到令牌字段。已有配置时请保留原文件，不要再次复制模板。
 
+**可选的 Spotify 歌名搜索**　要让机器人按歌名搜 Spotify，请在 [Spotify 开发者后台](https://developer.spotify.com/dashboard) 获取应用的 Client ID 和 Client Secret。按照官方 [Client Credentials 流程](https://developer.spotify.com/documentation/web-api/tutorials/client-credentials-flow)，将这两项分别填入同一份私有配置的 `SPOTIFY_CLIENT_ID` 和 `SPOTIFY_CLIENT_SECRET`。可用 `SPOTIFY_MARKET` 指定搜索地区，默认 `US`。不要把凭据写进仓库或发到 Discord。
+
+搜索只返回歌曲信息，不提供完整音轨，也不会延长试听时间。无需配置 Spotify 凭据即可使用链接、曲库编号和本地附件。
+
 ### 3. 启动并试音
 
 在仓库根目录执行离线检查，看到 `OK` 后启动前台进程。只有 `run` 会使用令牌登录 Discord。
@@ -52,33 +56,37 @@ chmod 600 .env
 .venv/bin/python -m musicbot run
 ```
 
-在 Discord 服务器的文字频道输入 `/help`。加入普通语音频道，在队列为空时执行 `/soundcheck`。语音连接就绪后，7 秒内会响四声。确认听到后，用 `/play` 的 `audio` 选项上传一段有权播放的音频，执行 `/now` 和 `/queue` 检查播放状态。用 `/leave` 立即退出。
+在 Discord 服务器的文字频道输入 `/help`。加入普通语音频道，在队列为空时执行 `/soundcheck`。语音连接就绪后，7 秒内会响四声。确认听到后，选中 `/play`，在第一格选「上传本地音频」，再用 `audio` 附上一段有权播放的音频。执行 `/now` 和 `/queue` 检查播放状态。用 `/leave` 立即退出。
 
 如需单独保存配置，可在运行命令前执行 `export MUSIC_ENV_FILE="$HOME/.config/discord-music/bot.env"`。先在该位置放好配置文件，并将其权限设为 `600`。后台服务需要单独指定相同的环境变量。
 
 ## 在 Discord 点歌
 
-在输入框选择斜杠指令，然后按提示填写选项。下方的 `#12` 代表曲库返回的歌曲编号，歌单里的 `position` 则是从 1 开始的排列序号。
+`/play` 的第一格「歌名或链接」必填。下表用 `/play #12` 表示选中指令后在第一格输入 `#12`，无需再选 `query`。这里的 `#12` 是曲库返回的歌曲编号，歌单里的 `position` 则是从 1 开始的排列序号。
 
 | 指令 | 操作 |
 | --- | --- |
-| `/play audio:文件` | 入库并播放。可用 `title` 指定歌名，或用 `query` 同时绑定单曲链接。 |
+| `/play 单曲链接` | 加入你的语音频道并排队。B 站可直接粘贴整段 `【标题】 链接`。YouTube 可用地址栏网址、分享链接或 Shorts 链接。 |
+| `/play 歌名` | 默认在 Spotify 搜索。可加上歌手名帮助区分同名歌曲。 |
+| `/play #12` | 直接点本服务器曲库中的第 12 号歌曲。 |
+| `/play 上传本地音频 audio:文件` | 入库并播放。第一格选「上传本地音频」会沿用文件名，也可填自定义歌名或要绑定的链接。`/play` 不再单列 `title`。 |
 | `/upload audio:文件 link:单曲链接` | 只入库。`link` 和 `title` 都可以省略。 |
 | `/library keyword:关键词` | 搜索本服务器曲库。省略关键词可查看最近入库的歌曲。 |
 | `/bind query:#12 link:单曲链接` | 将库内音频绑定到另一个平台链接，无需再次上传。 |
-| `/play query:#12` | 加入你的语音频道并排队。也可填写歌名或能匹配到音频的链接。 |
 | `/now`、`/queue` | 查看当前歌曲和播放队列。 |
 | `/pause`、`/resume`、`/skip` | 暂停、继续、切到下一首。 |
 | `/shuffle`、`/clear` | 打乱或清空等待队列，保留当前歌曲。 |
 | `/stop`、`/leave` | 两者都停止并清空队列。前者留在频道等待点歌，后者立即退出。 |
 | `/help`、`/soundcheck` | 查看帮助或在空闲时试音。 |
 
+输入时的自动补全仅查询本服曲库。选中本服候选会填入编号。直接提交歌名时，机器人优先查 Spotify。若未配置搜索、服务暂时不可用或没有结果，机器人会尝试匹配本服曲库。两边都找不到时，可点「在 Spotify 搜索」并将找到的单曲链接贴回 `/play`。
+
 同一服务器一次只能使用一个普通语音频道。播放或暂停期间，请先加入机器人所在的频道再点歌或控制播放。空闲时在另一个频道点歌，机器人会移过去。每个服务器最多排队 200 首，包含当前歌曲。
 
 ### 一起维护混合歌单
 
 1. `/playlist create name:夜间电台` 创建共享歌单。
-2. `/playlist add name:夜间电台 query:#12` 加入库内歌曲。其他成员也可以使用同一条指令，把 `query` 换成歌名或任一受支持平台的单曲链接。
+2. `/playlist add name:夜间电台 query:#12` 加入库内歌曲。其他成员也可以使用同一条指令，把 `query` 换成本服曲库的歌名或任一受支持平台的单曲链接。
 3. `/playlist list` 查看所有歌单，`/playlist show name:夜间电台` 查看歌曲和绑定状态。列表类指令可用 `page` 翻页，每页 10 项。
 4. 遇到「待绑定」，用 `/upload` 的 `link` 或 `/bind` 补齐音频。短链接不会自动展开，绑定时请使用收藏时的同一条短链接。
 5. `/playlist play name:夜间电台` 按顺序加入队列，跳过待绑定项。默认取前 200 条。可指定 `start:201 count:50` 选取第 201 至 250 首。
@@ -162,9 +170,13 @@ journalctl --user -u discord-music.service -n 50
 | `MUSIC_DATA_DIR` | `./data` | 曲库、歌单和音频目录。可使用独立的绝对路径。 |
 | `FETCH_TITLES` | `1` | 尝试查询公开标题。设为 `0` 可关闭。 |
 | `FETCH_PLATFORM` | `0` | 设为 `1` 时从平台获取公开音频。默认关闭，详见[音源接口](docs/providers.md)。 |
+| `SPOTIFY_CLIENT_ID` | 空 | Spotify 应用的 Client ID。两项凭据齐全才启用歌名搜索。 |
+| `SPOTIFY_CLIENT_SECRET` | 空 | Spotify 应用的 Client Secret。只保存在私有配置中。 |
+| `SPOTIFY_MARKET` | `US` | 搜索使用的两字母地区代码。 |
 
 - **更新与备份**　停止服务，备份整个数据目录和私有配置。执行 `git pull --ff-only`、`uv sync --frozen --no-dev` 和 `.venv/bin/python -m musicbot check`，通过后重新启动。曲库和歌单会保留，当前播放队列不会跨重启保留。
 - **回退到旧版本**　停止服务后，在代码目录执行 `git switch --detach <旧版本号>`，再用该版本的锁文件执行 `uv sync --frozen --no-dev`，确认 `.venv/bin/python -m musicbot check` 通过后重新启动。注意 `git merge --ff-only <旧版本号>` **不能**用来回退，Git 只会提示 `Already up to date.`。长期回退请改用 `git revert` 生成新提交。
 - **查看日志**　运行日志保存在数据目录下的 `logs/bot.log`。默认可执行 `tail -n 50 data/logs/bot.log` 查看近期记录。
+- **首播等待较长**　查看 `Play request` 和 `Playback startup` 两类日志，区分查歌、加入频道、排队和准备音频的时间。各项以毫秒计，详见[首播耗时](docs/providers.md#首播耗时)。
 - **看不到指令**　确认已安装到目标服务器，成员有「使用应用程序命令」权限。检查服务日志中是否有登录或同步错误。
 - **机器人在线但听不到声音**　检查频道覆盖权限、服务器静音状态、主机的出站 UDP 和 FFmpeg 检查结果，再在空闲频道执行 `/soundcheck`。

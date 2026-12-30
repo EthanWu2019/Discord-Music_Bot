@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 import discord
 from discord import app_commands as ac
 
 from .library import Track
+from .providers.registry import looks_like_link
+from .spotify_search import SearchUnavailable
 
 if TYPE_CHECKING:
     from .client import MusicClient
 
 log = logging.getLogger(__name__)
 Interaction = discord.Interaction
+UPLOAD_CHOICE = "上传本地音频"
 ACTIONS = {
     "pause": "暂停播放，长时间暂停会自动退出",
     "resume": "继续播放",
@@ -196,7 +201,7 @@ def install(bot: MusicClient) -> None:
         await reply(i, _format_page([describe(t) for t in resolved], len(tracks), page, heading))
 
     async def track_choices(i: Interaction, current: str):
-        if "://" in current:
+        if looks_like_link(current):
             return []
         return [
             ac.Choice(name=f"#{t.id} {t.title}〔{t.platform}〕"[:95], value=f"#{t.id}")
@@ -210,27 +215,50 @@ def install(bot: MusicClient) -> None:
             if current.casefold() in name.casefold()
         ][:25]
 
-    @tree.command(name="play", description="加入你所在的语音频道，按歌名、编号、可用链接或授权附件点歌")
+    async def play_choices(i: Interaction, current: str):
+        # Autocomplete is local. Only a submitted song name leaves the bot.
+        local = await track_choices(i, current)
+        if not current.strip() or current.strip() in UPLOAD_CHOICE:
+            local.insert(0, ac.Choice(name=UPLOAD_CHOICE, value=UPLOAD_CHOICE))
+        return local
+
+    @tree.command(name="play", description="粘贴单曲链接、输入歌名搜 Spotify，或选上传本地音频")
+    @ac.rename(query="歌名或链接")
     @ac.describe(
-        query="库内歌名、#编号或四平台单曲链接。附带音频时可填要绑定的链接",
-        audio="你有权播放的音频文件",
-        title="可选。上传时用此歌名替代文件名",
+        query="直接粘贴链接、输入歌名或 #编号。上传时可填歌名或选择「上传本地音频」",
+        audio="上传本地音频",
     )
-    @ac.autocomplete(query=track_choices)
+    @ac.autocomplete(query=play_choices)
     @ac.checks.cooldown(5, 10, key=lambda i: (i.guild_id, i.user.id))
     async def play(
         i: Interaction,
-        query: str | None = None,
+        query: str,
         audio: discord.Attachment | None = None,
-        title: str | None = None,
     ):
         voice(i)
+        started = time.monotonic()
+        query = query.strip()
         if audio is not None:
-            track = await bot.ingest.upload(i.guild_id, audio, title, query)
-        elif query and not title:
-            track = await bot.ingest.reference(i.guild_id, query)
+            link = query if looks_like_link(query) else None
+            title = None if link or query == UPLOAD_CHOICE else query
+            track = await bot.ingest.upload(i.guild_id, audio, title, link)
+        elif query == UPLOAD_CHOICE:
+            raise ValueError("请在 audio 选项中附上本地音频文件。")
         else:
-            raise ValueError("请填写 query 或附上 audio。title 只用于附件。")
+            try:
+                track = await bot.ingest.play_request(i.guild_id, query)
+            except SearchUnavailable as exc:
+                view = discord.ui.View(timeout=180)
+                view.add_item(
+                    discord.ui.Button(
+                        label="在 Spotify 搜索",
+                        url="https://open.spotify.com/search/" + quote(query, safe=""),
+                    )
+                )
+                return await i.edit_original_response(
+                    content=str(exc), view=view, allowed_mentions=discord.AllowedMentions.none()
+                )
+        log.info("Play request lookup_ms=%d", round((time.monotonic() - started) * 1000))
         if not track.playable:
             return await reply(i, f"{describe(track)}\n{NEEDS_FILE}")
         await reply(i, f"{describe(track)}\n" + await enqueue(bot, i, [track]))
@@ -246,7 +274,7 @@ def install(bot: MusicClient) -> None:
         i: Interaction, audio: discord.Attachment, link: str | None = None, title: str | None = None
     ):
         track = await bot.ingest.upload(i.guild_id, audio, title, link)
-        await reply(i, f"已入库 {describe(track)}。用 /play query:#{track.id} 点歌。")
+        await reply(i, f"已入库 {describe(track)}。用 /play #{track.id} 点歌。")
 
     @tree.command(name="bind", description="把已有音频绑定到另一个平台的单曲链接，无需重复上传")
     @ac.autocomplete(query=track_choices)
@@ -361,7 +389,8 @@ def install(bot: MusicClient) -> None:
         await reply(
             i,
             "**一起听歌**\n加入普通语音频道，用 /soundcheck 试音。\n"
-            "用 /play 附上你有权播放的音频，或使用 /upload 先入库。用 /library 查找歌名和编号。\n"
+            "选中 /play 后直接粘贴链接或输入歌名。默认搜 Spotify，#编号 直接从本服曲库点歌。\n"
+            "上传时第一格填歌名或选「上传本地音频」，再在 audio 附上文件。用 /library 查编号。\n"
             "B站、Spotify、YouTube、SoundCloud 的链接可混合收藏。匹配到曲库音频即可点歌，待绑定的歌曲可用 /upload 或 /bind 补齐。\n"
             "用 /playlist create 建歌单，/playlist add 加歌，/playlist play 播放，/playlist show 查看。\n"
             "用 /queue 查看队列，/pause 暂停，/resume 继续，/skip 切歌，/shuffle 打乱，/stop 停播，/leave 退出。\n"

@@ -17,6 +17,9 @@ class YouTubeProvider(Provider):
 
     def parse(self, url: SplitResult, params: dict[str, list[str]]) -> Reference:
         path = url.path.removesuffix("/")
+        if "v" in params and (path != "/watch" or url.netloc.lower() == "youtu.be"):
+            # Short, embedded and share URLs already identify a video in the path.
+            raise invalid_url()
         if url.netloc.lower() == "youtu.be":
             video = path.removeprefix("/")
         elif path == "/watch":

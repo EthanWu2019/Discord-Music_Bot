@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,12 +28,19 @@ class Settings:
     # Fetching public platform audio is opt-in. An existing deployment keeps its
     # current behaviour until the operator turns this on.
     fetch_platform: bool = False
+    spotify_client_id: str = field(default="", repr=False)
+    spotify_client_secret: str = field(default="", repr=False)
+    spotify_market: str = "US"
 
     @classmethod
     def load(cls) -> Settings:
         file = Path(os.getenv("MUSIC_ENV_FILE", ".env")).expanduser()
         conf = {**dotenv_values(file, interpolate=False), **os.environ}
         os.environ.pop("DISCORD_TOKEN", None)
+        os.environ.pop("SPOTIFY_CLIENT_SECRET", None)
+        market = (conf.get("SPOTIFY_MARKET") or "US").strip().upper()
+        if not re.fullmatch("[A-Z]{2}", market):
+            raise ValueError("SPOTIFY_MARKET 应为两位地区代码，例如 US。")
 
         def number(key: str, default: int, low: int, high: int) -> int:
             try:
@@ -54,6 +62,9 @@ class Settings:
             platform_storage_mb=number("PLATFORM_STORAGE_MB", 512, 1, 102400),
             metadata=conf.get("FETCH_TITLES", "1") == "1",
             fetch_platform=conf.get("FETCH_PLATFORM", "0") == "1",
+            spotify_client_id=(conf.get("SPOTIFY_CLIENT_ID") or "").strip(),
+            spotify_client_secret=(conf.get("SPOTIFY_CLIENT_SECRET") or "").strip(),
+            spotify_market=market,
         )
 
 

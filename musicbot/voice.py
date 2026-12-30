@@ -163,14 +163,35 @@ def voice_block(voice: discord.VoiceClient) -> str | None:
     return None
 
 
-async def wait_ready(voice: discord.VoiceClient, active: Callable[[], bool], settle: bool) -> None:
+def ready_mark(voice: discord.VoiceClient) -> tuple[object, object, float] | None:
+    """Start the join grace period while the player is preparing the first track."""
+    if not isinstance(voice, MusicVoiceClient) or voice_block(voice):
+        return None
+    state = voice._connection
+    return state, getattr(state, "dave_session", None), asyncio.get_running_loop().time()
+
+
+async def wait_ready(
+    voice: discord.VoiceClient,
+    active: Callable[[], bool],
+    settle: bool,
+    mark: tuple[object, object, float] | None = None,
+) -> None:
     """Caller owns the deadline. Recheck after the first join, move or reconnect."""
     while active():
         if voice_block(voice):
             settle = True
+            mark = None
             await asyncio.sleep(0.05)
         elif settle and isinstance(voice, MusicVoiceClient):
-            await asyncio.sleep(0.4)
+            # Credit elapsed preparation only if both readiness checks saw
+            # the same transport and voice session. A reconnect starts fresh.
+            remaining = 0.4
+            state = voice._connection
+            if mark and state is mark[0] and getattr(state, "dave_session", None) is mark[1]:
+                remaining -= asyncio.get_running_loop().time() - mark[2]
+            if remaining > 0:
+                await asyncio.sleep(remaining)
             settle = False
         else:
             return
