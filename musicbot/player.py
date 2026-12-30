@@ -9,6 +9,7 @@ import random
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -16,6 +17,7 @@ import discord
 
 from .audio import BufferedOpusSource
 from .library import Track
+from .providers import LibraryFile
 from .voice import MusicVoiceClient, counters, voice_block, wait_ready
 
 log = logging.getLogger(__name__)
@@ -49,6 +51,7 @@ class PlayerManager:
         buffer_seconds: float = 8,
         max_queue: int = 200,
         reconnect_seconds: float = 20,
+        prepare_asset: Callable[[int, LibraryFile], Awaitable[Path]] | None = None,
     ):
         if not all(math.isfinite(v) and v > 0 for v in (idle_seconds, max_queue, reconnect_seconds)):
             raise ValueError("队列长度和超时时间必须为正数。")
@@ -58,6 +61,7 @@ class PlayerManager:
         self.buffer_seconds = buffer_seconds
         self.max_queue = max_queue
         self.reconnect_seconds = reconnect_seconds
+        self.prepare_asset = prepare_asset
         self._sessions: dict[int, _Session] = {}
         # A long voice handshake must not block commands in another guild.
         self._locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
@@ -85,9 +89,16 @@ class PlayerManager:
         return head + [item.track for item in session.pending]
 
     async def enqueue(self, channel: discord.VoiceChannel, tracks: list[Track], notify: Notify) -> int:
-        if not tracks or any(track.path is None for track in tracks):
-            raise ValueError("请先为歌曲绑定可播放的音频文件。")
         guild_id = channel.guild.id
+        if not tracks or any(not track.playable for track in tracks):
+            raise ValueError("请先为歌曲绑定可播放的音频文件。")
+        for track in tracks:
+            if track.path is None and (
+                self.prepare_asset is None
+                or not isinstance(track.asset, LibraryFile)
+                or track.asset.guild_id != guild_id
+            ):
+                raise ValueError("该音频文件不属于本服务器或未配置授权曲库。")
         async with self._lock(guild_id):
             if self._closed:
                 raise ValueError("机器人正在关闭。")
@@ -134,6 +145,20 @@ class PlayerManager:
             session.idle = self._spawn(self._expire(session))
 
     async def _start(self, session: _Session, item: _Request) -> None:
+        if session.now is not item:
+            return
+        path = item.track.path
+        if path is None:
+            # Keep slow library work out of the voice prefetch lock. After a skip,
+            # the next cached song can start even while the old file is being prepared.
+            assert self.prepare_asset is not None and item.track.asset is not None
+            try:
+                path = await self.prepare_asset(session.guild_id, item.track.asset)
+            except Exception as exc:  # noqa: BLE001 - isolate the library callback to this request
+                self._finished(session, item, exc)
+                return
+            if session.now is not item:
+                return
         # Serialise local prefetch per guild. Skip/stop can supersede a request
         # while its worker thread is blocked, but must never leak its source.
         async with session.loading:
@@ -142,8 +167,6 @@ class PlayerManager:
             source = None
             handed_off = False
             try:
-                path = item.track.path
-                assert path is not None
                 source = await asyncio.to_thread(BufferedOpusSource, path, self.buffer_seconds)
                 if session.now is not item:
                     return

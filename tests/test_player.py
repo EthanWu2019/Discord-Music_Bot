@@ -11,6 +11,7 @@ import pytest
 from musicbot import player
 from musicbot.library import Track
 from musicbot.player import PlayerManager
+from musicbot.providers import LibraryFile
 
 
 class Source:
@@ -82,6 +83,10 @@ class Voice:
 
 def track(n):
     return Track(n, f"test-{n}", "上传", None, Path(f"{n}.opus"))
+
+
+def library_track(guild=1):
+    return Track(7, "library", "曲库", None, None, asset=LibraryFile(guild_id=guild, name="clip.flac"))
 
 
 async def until(condition):
@@ -273,6 +278,72 @@ async def test_skip_during_buffering_closes_old_source(manager, monkeypatch):
     await until(channel.voice.is_playing)
     assert sources[0].closed and channel.voice.history == [sources[1]]
     assert manager.current(1) == track(2)
+
+
+async def test_library_prepares_only_when_track_becomes_current():
+    channel = Channel()
+    prepare = AsyncMock(return_value=Path("prepared.opus"))
+    manager = PlayerManager(prepare_asset=prepare)
+    song = library_track()
+    await manager.enqueue(channel, [track(1), song], AsyncMock())
+    await until(channel.voice.is_playing)
+    prepare.assert_not_awaited()
+    await channel.voice.finish()
+    await until(channel.voice.is_playing)
+    prepare.assert_awaited_once_with(1, song.asset)
+    assert channel.voice.history[-1].path == Path("prepared.opus")
+    await manager.close()
+
+
+async def test_library_rejects_cross_guild_and_unconfigured_assets_before_connect(manager):
+    channel = Channel()
+    with pytest.raises(ValueError, match="授权曲库"):
+        await manager.enqueue(channel, [library_track()], AsyncMock())
+    prepare = AsyncMock()
+    configured = PlayerManager(prepare_asset=prepare)
+    with pytest.raises(ValueError, match="本服务器"):
+        await configured.enqueue(channel, [track(1), library_track(guild=2)], AsyncMock())
+    channel.connect.assert_not_awaited()
+    prepare.assert_not_awaited()
+    assert not configured.snapshot(1)
+    await configured.close()
+
+
+async def test_skip_during_library_preparation_never_starts_stale_file():
+    channel = Channel()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def prepare(guild, asset):
+        started.set()
+        await release.wait()
+        return Path("stale.opus")
+
+    manager = PlayerManager(prepare_asset=prepare)
+    await manager.enqueue(channel, [library_track(), track(2)], AsyncMock())
+    await asyncio.wait_for(started.wait(), 2)
+    await manager.control(channel, "skip")
+    try:
+        await until(channel.voice.is_playing)
+    finally:
+        release.set()
+    await asyncio.sleep(0)
+    assert manager.current(1) == track(2)
+    await manager.close()
+    assert [source.path for source in channel.voice.history] == [track(2).path]
+
+
+async def test_library_preparation_failure_continues_with_next_song():
+    channel = Channel()
+    notify = AsyncMock()
+    prepare = AsyncMock(side_effect=FileNotFoundError)
+    manager = PlayerManager(prepare_asset=prepare)
+    await manager.enqueue(channel, [library_track(), track(2)], notify)
+    await until(channel.voice.is_playing)
+    await until(lambda: notify.await_count == 2)
+    assert any("已跳过" in call.args[0] for call in notify.await_args_list)
+    assert manager.snapshot(1) == [track(2)]
+    assert [source.path for source in channel.voice.history] == [track(2).path]
+    await manager.close()
 
 
 async def test_source_failures_advance_and_notification_failure_is_isolated(manager, monkeypatch):

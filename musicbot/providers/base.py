@@ -1,0 +1,94 @@
+"""Public provider contract. Library IDs are scoped to one Discord guild."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
+from dataclasses import dataclass
+from urllib.parse import SplitResult
+
+
+@dataclass(frozen=True, slots=True)
+class Reference:
+    key: str
+    platform: str
+    source_id: str
+    url: str
+    title: str
+
+
+@dataclass(frozen=True, slots=True)
+class TitleRequest:
+    endpoint: str
+    params: dict[str, str]
+    fields: tuple[str, ...] = ("title",)
+
+
+@dataclass(frozen=True, slots=True)
+class AudioRequest:
+    guild_id: int
+    ref: Reference
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryMatch:
+    """Return the ID of a track already imported into this guild."""
+
+    guild_id: int
+    track_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryFile:
+    """One file in the operator-provided library for this guild. No paths or URIs."""
+
+    guild_id: int
+    name: str
+
+
+AudioMatch = LibraryMatch | LibraryFile
+
+
+@dataclass(frozen=True, slots=True)
+class Catalog:
+    """Read-only per-request snapshot. Keys are normalized platform URLs."""
+
+    guild_id: int
+    entries: Mapping[str, int | LibraryFile]
+
+    def lookup(self, request: AudioRequest) -> AudioMatch | None:
+        if request.guild_id != self.guild_id:
+            return None
+        target = self.entries.get(request.ref.url)
+        if isinstance(target, LibraryFile):
+            return target if target.guild_id == self.guild_id else None
+        return LibraryMatch(self.guild_id, target) if target is not None else None
+
+
+class Provider(ABC):
+    key: str
+    label: str
+    hosts: frozenset[str]
+
+    @abstractmethod
+    def parse(self, url: SplitResult, params: dict[str, list[str]]) -> Reference:
+        """Offline, deterministic and idempotent. Reject invalid links with ValueError."""
+
+    @abstractmethod
+    def title_request(self, ref: Reference) -> TitleRequest | None:
+        """Describe an optional public JSON metadata lookup."""
+
+    async def resolve_audio(self, request: AudioRequest, catalog: Catalog) -> AudioMatch | None:
+        """Map a reference to an authorized library record, or return None."""
+        return catalog.lookup(request)
+
+
+def invalid_url() -> ValueError:
+    return ValueError("请提供 B站、Spotify、YouTube 或 SoundCloud 的单曲链接。")
+
+
+def single(params: dict[str, list[str]], key: str, default: str = "") -> str:
+    values = params.get(key, [default])
+    if len(values) != 1:
+        raise invalid_url()
+    return values[0]

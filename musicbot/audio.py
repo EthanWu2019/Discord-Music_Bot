@@ -12,6 +12,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path
 from typing import BinaryIO
 
@@ -155,7 +156,12 @@ def _encode(source: BinaryIO, output: BinaryIO, max_seconds: int) -> None:
 
 
 def transcode(
-    source: Path, root: Path, guild: int, *, max_seconds: int = 1200, max_storage_mb: int = 1024
+    source: Path | BinaryIO,
+    root: Path,
+    guild: int,
+    *,
+    max_seconds: int = 1200,
+    max_storage_mb: int = 1024,
 ) -> Path:
     """Blocking. Validate and atomically publish an upload inside this guild's cache."""
     if not isinstance(guild, int) or guild <= 0 or max_seconds <= 0 or max_storage_mb <= 0:
@@ -166,8 +172,10 @@ def transcode(
     temp = None
     try:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with _open_regular(source) as upload:
-            if not 0 < os.fstat(upload.fileno()).st_size <= MAX_INPUT_BYTES:
+        # A library file arrives through an already verified, directory-scoped descriptor.
+        with _open_regular(source) if isinstance(source, Path) else nullcontext(source) as upload:
+            info = os.fstat(upload.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_INPUT_BYTES:
                 raise ValueError("请上传非空且不超过 100 MiB 的音频文件。")
             key = hashlib.file_digest(upload, "sha256").hexdigest()
             target = folder / f"{key}.opus"

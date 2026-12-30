@@ -1,4 +1,4 @@
-"""Ingest user-provided files. Public provider links are only used for metadata."""
+"""Ingest uploads and match platform references against authorized guild audio."""
 
 from __future__ import annotations
 
@@ -21,33 +21,29 @@ import discord
 from .audio import MAX_INPUT_BYTES, transcode
 from .config import Settings
 from .library import Library, Track, normalize_url
+from .providers import DEFAULT_PROVIDERS, LibraryFile, ProviderRegistry
+from .providers.catalog import open_asset
+from .resolution import AudioResolver
 
 log = logging.getLogger(__name__)
-_ENDPOINTS = {
-    "Spotify": "https://open.spotify.com/oembed",
-    "YouTube": "https://www.youtube.com/oembed",
-    "SoundCloud": "https://soundcloud.com/oembed",
-}
 
 
-async def metadata_title(http: aiohttp.ClientSession, url: str) -> str | None:
+async def metadata_title(
+    http: aiohttp.ClientSession, url: str, *, providers: ProviderRegistry = DEFAULT_PROVIDERS
+) -> str | None:
     """Fetch at most 64 KiB of public JSON. Never follow redirects or load embeds."""
-    platform, canonical, _ = normalize_url(url)
-    parsed = urlsplit(canonical)
-    if parsed.hostname in {"b23.tv", "on.soundcloud.com"}:
-        return None
-    if platform == "B站":
-        video = parsed.path.split("/")[-1]
-        endpoint = "https://api.bilibili.com/x/web-interface/view"
-        params = {"bvid": video} if video.startswith("BV") else {"aid": video[2:]}
-    else:
-        endpoint = _ENDPOINTS[platform]
-        params = {"url": canonical, "format": "json"}
     try:
+        ref = providers.parse(url)
+        spec = providers.get(ref.key).title_request(ref)
+        if spec is None:
+            return None
         async with (
             asyncio.timeout(3.5),
             http.get(
-                endpoint, params=params, allow_redirects=False, headers={"Accept": "application/json"}
+                spec.endpoint,
+                params=spec.params,
+                allow_redirects=False,
+                headers={"Accept": "application/json"},
             ) as response,
         ):
             if response.status != 200 or response.content_type != "application/json":
@@ -57,14 +53,14 @@ async def metadata_title(http: aiohttp.ClientSession, url: str) -> str | None:
                 body.extend(chunk)
                 if len(body) > 65536:
                     return None
-            result = json.loads(body)
-            if platform == "B站":
-                result = result["data"]
-            title = result["title"]
+            title = json.loads(body)
+            for field in spec.fields:
+                title = title[field]
             if isinstance(title, str):
                 return " ".join(title.replace("\x00", "").split())[:160] or None
-    except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, RecursionError):
-        return None
+    except Exception as exc:
+        # Optional metadata must never prevent a library match, even for custom providers.
+        log.debug("Title lookup failed (%s)", type(exc).__name__)
     return None
 
 
@@ -119,7 +115,16 @@ def test_signal(file: Path) -> None:
 
 
 class Ingest:
-    def __init__(self, settings: Settings, library: Library, http: aiohttp.ClientSession):
+    def __init__(
+        self,
+        settings: Settings,
+        library: Library,
+        http: aiohttp.ClientSession,
+        *,
+        providers: ProviderRegistry | None = None,
+    ):
+        self.providers = providers or library.providers
+        self.resolver = AudioResolver(library, self.providers)
         self.settings = settings
         self.lib = library
         self.http = http
@@ -129,20 +134,43 @@ class Ingest:
     async def reference(self, guild: int, query: str) -> Track:
         track = self.lib.resolve(guild, query)
         if track.url and not track.path and self.settings.metadata:
-            if track.title == normalize_url(track.url)[2]:
-                title = await metadata_title(self.http, track.url)
+            try:
+                fallback = self.lib.providers.parse(track.url).title
+            except ValueError:
+                fallback = None
+            if track.title == fallback:
+                title = await metadata_title(self.http, track.url, providers=self.providers)
                 if title:
                     track = self.lib.set_reference_title(guild, track.id, title)
-        return track
+        return (await self.playable(guild, [track]))[0]
+
+    async def playable(self, guild: int, tracks: list[Track]) -> list[Track]:
+        return await self.resolver.batch(guild, tracks)
 
     def _lock(self, guild: int) -> asyncio.Lock:
         return self.locks.setdefault(guild, asyncio.Lock())
+
+    async def prepare_asset(self, guild: int, asset: LibraryFile) -> Path:
+        """Reopen at play time so a removed file cannot be revived from cache."""
+
+        def prepare() -> Path:
+            with open_asset(self.settings.root, guild, asset) as source:
+                return transcode(
+                    source,
+                    self.settings.root,
+                    guild,
+                    max_seconds=self.settings.max_seconds,
+                    max_storage_mb=self.settings.max_storage_mb,
+                )
+
+        async with self._lock(guild), self.workers:
+            return await asyncio.to_thread(prepare)
 
     async def upload(
         self, guild: int, audio: discord.Attachment, title: str | None, link: str | None
     ) -> Track:
         if link:
-            _, link, _ = normalize_url(link)
+            _, link, _ = normalize_url(link, providers=self.lib.providers)
         title = (title or Path(audio.filename).stem).strip()
         if not 0 < len(title) <= 160:
             raise ValueError("请指定 1 至 160 个字符的歌名。")

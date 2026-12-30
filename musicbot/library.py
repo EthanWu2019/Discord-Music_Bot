@@ -8,7 +8,8 @@ import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+
+from .providers import DEFAULT_PROVIDERS, LibraryFile, ProviderRegistry
 
 
 @dataclass(frozen=True)
@@ -18,75 +19,17 @@ class Track:
     platform: str
     url: str | None
     path: Path | None
+    asset: LibraryFile | None = None
+
+    @property
+    def playable(self) -> bool:
+        return self.path is not None or self.asset is not None
 
 
-_BAD_URL = "请提供 B站、Spotify、YouTube 或 SoundCloud 的单曲链接。"
-_YOUTUBE = {"www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com"}
-_SOUNDCLOUD = {"www.soundcloud.com", "soundcloud.com", "m.soundcloud.com"}
-
-
-def _single(params: dict[str, list[str]], key: str, default: str = "") -> str:
-    values = params.get(key, [default])
-    if len(values) != 1:
-        raise ValueError(_BAD_URL)
-    return values[0]
-
-
-def normalize_url(url: str) -> tuple[str, str, str]:
-    """Return platform, canonical URL and fallback title without making requests."""
-    url = url.strip().removeprefix("<").removesuffix(">")
-    if len(url) > 2048 or re.search(r"[\s\x00-\x1f\x7f\\]", url):
-        raise ValueError(_BAD_URL)
-    try:
-        parsed = urlsplit(url)
-        params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=64)
-    except ValueError:
-        raise ValueError(_BAD_URL) from None
-    # Matching the entire authority also rejects credentials, ports and lookalike hosts.
-    host, path = parsed.netloc.lower(), parsed.path.removesuffix("/")
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError(_BAD_URL)
-
-    if host in _YOUTUBE or host == "youtu.be":
-        if host == "youtu.be":
-            video = path.removeprefix("/")
-        elif path == "/watch":
-            video = _single(params, "v")
-        elif m := re.fullmatch(r"/(?:shorts|embed|live)/([^/]+)", path):
-            video = m[1]
-        else:
-            raise ValueError(_BAD_URL)
-        if re.fullmatch(r"[A-Za-z0-9_-]{11}", video):
-            return "YouTube", f"https://www.youtube.com/watch?v={video}", f"YouTube · {video}"
-
-    if host == "open.spotify.com" and (
-        m := re.fullmatch(r"/(?:intl-[a-zA-Z-]+/)?(?:embed/)?track/([A-Za-z0-9]{22})", path)
-    ):
-        return "Spotify", f"https://open.spotify.com/track/{m[1]}", f"Spotify · {m[1]}"
-
-    if host in {"www.bilibili.com", "m.bilibili.com", "bilibili.com"} and (
-        m := re.fullmatch(r"/video/(BV[A-Za-z0-9]{10}|av[1-9][0-9]{0,18})", path)
-    ):
-        page = _single(params, "p", "1")
-        if not re.fullmatch(r"[1-9][0-9]{0,5}", page):
-            raise ValueError(_BAD_URL)
-        suffix = "" if page == "1" else f"?p={page}"
-        return "B站", f"https://www.bilibili.com/video/{m[1]}{suffix}", f"B站 · {m[1]}{suffix}"
-
-    if host in _SOUNDCLOUD:
-        m = re.fullmatch(r"/([a-zA-Z0-9_-]{1,100})/([a-zA-Z0-9_-]{1,150})", path)
-        if m and m[1].lower() not in {"discover", "charts", "search", "you", "stream", "tags"}:
-            if m[2].lower() in {"sets", "reposts", "likes", "popular-tracks", "tracks", "albums"}:
-                raise ValueError(_BAD_URL)
-            if "secret_token" in params:
-                raise ValueError("请使用公开的单曲链接，不要提交私密分享令牌。")
-            return "SoundCloud", f"https://soundcloud.com{path.lower()}", m[2].replace("-", " ")
-
-    # A short link stays a distinct key. Never follow a user-controlled redirect.
-    if host in {"b23.tv", "on.soundcloud.com"} and re.fullmatch(r"/[A-Za-z0-9_-]{3,80}", path):
-        source = "B站" if host == "b23.tv" else "SoundCloud"
-        return source, f"https://{host}{path}", f"{source} · {path[1:]}"
-    raise ValueError(_BAD_URL)
+def normalize_url(url: str, *, providers: ProviderRegistry = DEFAULT_PROVIDERS) -> tuple[str, str, str]:
+    """Preserve the storage contract for existing songs and playlists."""
+    ref = providers.parse(url)
+    return ref.platform, ref.url, ref.title
 
 
 _SCHEMA = """
@@ -129,7 +72,8 @@ def _label(value: str, what: str, limit: int) -> str:
 
 
 class Library:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, providers: ProviderRegistry = DEFAULT_PROVIDERS):
+        self.providers = providers
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / "library.sqlite3", timeout=2)
@@ -208,7 +152,7 @@ class Library:
             raise ValueError("音频文件不存在或不属于本服务器。")
         platform = "本地"
         if url is not None:
-            platform, url, _ = normalize_url(url)
+            platform, url, _ = normalize_url(url, providers=self.providers)
         with self._write():
             if url:
                 old = self.db.execute(
@@ -236,14 +180,18 @@ class Library:
             ).fetchone()
             return self._track(row)
 
+    def track(self, guild: int, track_id: int) -> Track:
+        """Recheck guild ownership and local file availability without creating a reference."""
+        return self._track(self._get(guild, track_id))
+
     def resolve(self, guild: int, query: str) -> Track:
         query = query.strip()
         if re.fullmatch(r"#[0-9]+", query):
             if len(query) > 20:
                 raise ValueError("无效的歌曲编号。")
-            return self._track(self._get(guild, int(query[1:])))
+            return self.track(guild, int(query[1:]))
         if "://" in query:
-            platform, url, title = normalize_url(query)
+            platform, url, title = normalize_url(query, providers=self.providers)
             with self._write():
                 self.db.execute(
                     "INSERT INTO tracks(guild,title,platform,url) VALUES (?,?,?,?) "

@@ -1,3 +1,6 @@
+import asyncio
+import json
+import wave
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
@@ -159,3 +162,89 @@ def test_page_bounds():
     assert "第" not in page_of([], 1, "曲库")
     with pytest.raises(ValueError):
         page_of(["hello"], 2, "mix")
+
+
+async def test_provider_matches_reach_commands_and_refresh_without_restarting(bot):
+    i = interaction()
+    path = bot.settings.root / "audio" / "11" / "voice.opus"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    source = bot.library.register(11, "recording", path)
+    catalog = bot.settings.root / "sources" / "11.json"
+    catalog.parent.mkdir()
+    catalog.write_text(json.dumps({LINK: source.id}))
+    bot.players.enqueue = AsyncMock(return_value=1)
+    group = bot.tree.get_command("playlist")
+    await group.get_command("create").callback(i, "Mix")
+    await group.get_command("add").callback(i, "Mix", LINK)
+    assert "待绑定" not in i.edit_original_response.await_args.kwargs["content"]
+    (ref,) = bot.library.tracks(11, "Mix")
+    assert ref.path is None and ref.url == LINK and ref.id != source.id
+    await group.get_command("show").callback(i, "Mix")
+    assert "待绑定" not in i.edit_original_response.await_args.kwargs["content"]
+    await bot.tree.get_command("library").callback(i)
+    assert "待绑定" not in i.edit_original_response.await_args.kwargs["content"]
+
+    for query in (LINK, f"#{ref.id}", ref.title):
+        await bot.tree.get_command("play").callback(i, query)
+    await group.get_command("play").callback(i, "Mix")
+    assert bot.players.enqueue.await_count == 4
+    for call in bot.players.enqueue.await_args_list:
+        (track,) = call.args[1]
+        assert track == Track(ref.id, ref.title, ref.platform, LINK, path)
+
+    catalog.unlink()
+    await group.get_command("show").callback(i, "Mix")
+    assert "待绑定" in i.edit_original_response.await_args.kwargs["content"]
+    await bot.tree.get_command("play").callback(i, LINK)
+    assert NEEDS_FILE in i.edit_original_response.await_args.kwargs["content"]
+    assert bot.players.enqueue.await_count == 4
+    with pytest.raises(ValueError, match="绑定"):
+        await group.get_command("play").callback(i, "Mix")
+
+
+async def test_playlist_show_resolves_visible_page_only(bot):
+    i = interaction()
+    bot.library.create(11, "Mix", 123)
+    for index in range(15):
+        ref = bot.library.resolve(11, f"https://youtu.be/{index:011d}")
+        bot.library.add(11, "Mix", ref.id)
+    bot.ingest.playable = AsyncMock(wraps=bot.ingest.playable)
+    await bot.tree.get_command("playlist").get_command("show").callback(i, "Mix", 2)
+    assert bot.ingest.playable.await_args.args[1] == bot.library.tracks(11, "Mix")[10:]
+    content = i.edit_original_response.await_args.kwargs["content"]
+    assert "15 项" in content and "2/2 页" in content and "11. #" in content
+
+
+async def test_link_to_authorized_wav_reaches_real_buffer_with_offline_voice(bot):
+    i = interaction()
+    root = bot.settings.root / "sources"
+    (root / "11").mkdir(parents=True)
+    with wave.open(str(root / "11" / "recording.wav"), "wb") as source:
+        source.setparams((1, 2, 48000, 0, "NONE", ""))
+        source.writeframes(bytes(9600))
+    (root / "11.json").write_text(json.dumps({LINK: {"file": "recording.wav"}}))
+
+    channel = i.user.voice.channel
+    channel.id = 42
+    ready = asyncio.Event()
+    voice_client = NS(
+        channel=channel,
+        is_connected=lambda: True,
+        play=Mock(side_effect=lambda *args, **kwargs: ready.set()),
+        stop=Mock(),
+        disconnect=AsyncMock(),
+    )
+    channel.connect = AsyncMock(return_value=voice_client)
+    bot.get_partial_messageable = Mock(return_value=NS(send=AsyncMock()))
+    await bot.tree.get_command("play").callback(i, LINK)
+    assert "已加入 1 首" in i.edit_original_response.await_args.kwargs["content"]
+    await asyncio.wait_for(ready.wait(), timeout=5)
+    player_source = voice_client.play.call_args.args[0]
+    try:
+        assert player_source.is_opus()
+        assert len(list(iter(player_source.read, b""))) == 6
+        assert player_source.error is None
+        assert bot.players.current(11).url == LINK
+    finally:
+        player_source.cleanup()

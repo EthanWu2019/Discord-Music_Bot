@@ -1,6 +1,7 @@
 """Gateway client with no web listener or message-content permission."""
 
 import logging
+from pathlib import Path
 
 import aiohttp
 import discord
@@ -11,6 +12,7 @@ from .config import Settings
 from .ingest import Ingest
 from .library import Library
 from .player import PlayerManager
+from .providers import LibraryFile
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +31,9 @@ class MusicClient(discord.Client):
         self.settings = settings
         self.library = Library(settings.root)
         self.players = PlayerManager(
-            idle_seconds=settings.idle_seconds, buffer_seconds=settings.buffer_seconds
+            idle_seconds=settings.idle_seconds,
+            buffer_seconds=settings.buffer_seconds,
+            prepare_asset=self._prepare_asset,
         )
         self.tree = MusicTree(
             self,
@@ -41,6 +45,9 @@ class MusicClient(discord.Client):
         self.ingest: Ingest
         self._shutting_down = False
         install(self)
+
+    async def _prepare_asset(self, guild: int, asset: LibraryFile) -> Path:
+        return await self.ingest.prepare_asset(guild, asset)
 
     async def setup_hook(self) -> None:
         if self.settings.application_id and self.application_id != self.settings.application_id:

@@ -33,19 +33,24 @@ def safe(value: str) -> str:
 
 def describe(track: Track) -> str:
     ref = f"#{track.id} " if track.id else ""
-    status = "" if track.path else " · 待绑定"
+    status = "" if track.playable else " · 待绑定"
     return f"{ref}{safe(track.title)}〔{track.platform}{status}〕"
 
 
 def page_of(entries: list[str], page: int, heading: str) -> str:
-    if not entries:
+    start = (page - 1) * 10
+    return _format_page(entries[start : start + 10], len(entries), page, heading)
+
+
+def _format_page(entries: list[str], count: int, page: int, heading: str) -> str:
+    if not count:
         return f"{heading} 暂无内容。"
-    total = (len(entries) + 9) // 10
+    total = (count + 9) // 10
     if page < 1 or page > total:
         raise ValueError(f"页码范围为 1 至 {total}。")
     start = (page - 1) * 10
-    lines = [f"**{heading}**　{len(entries)} 项　{page}/{total} 页"]
-    for position, entry in enumerate(entries[start : start + 10], start + 1):
+    lines = [f"**{heading}**　{count} 项　{page}/{total} 页"]
+    for position, entry in enumerate(entries, start + 1):
         lines.append(
             f"{position}. {discord.utils.escape_mentions(entry[:115])}{'…' if len(entry) > 115 else ''}"
         )
@@ -139,7 +144,7 @@ class Controls(discord.ui.View):
 
 
 async def enqueue(bot: MusicClient, i: Interaction, tracks: list[Track]) -> str:
-    playable = [track for track in tracks if track.path]
+    playable = [track for track in tracks if track.playable]
     if not playable:
         raise ValueError(NEEDS_FILE if tracks else "这个歌单还是空的。")
     channel = voice(i)
@@ -184,11 +189,17 @@ def install(bot: MusicClient) -> None:
     lists = ac.Group(name="playlist", description="本服务器的共享混合歌单")
     tree.add_command(lists)
 
+    async def track_page(i: Interaction, tracks: list[Track], page: int, heading: str):
+        start = (page - 1) * 10
+        visible = tracks[start : start + 10] if page >= 1 else []
+        resolved = await bot.ingest.playable(i.guild_id, visible)
+        await reply(i, _format_page([describe(t) for t in resolved], len(tracks), page, heading))
+
     async def track_choices(i: Interaction, current: str):
         if "://" in current:
             return []
         return [
-            ac.Choice(name=describe(t)[:95], value=f"#{t.id}")
+            ac.Choice(name=f"#{t.id} {t.title}〔{t.platform}〕"[:95], value=f"#{t.id}")
             for t in lib.search(i.guild_id, current, 20)
         ]
 
@@ -199,9 +210,7 @@ def install(bot: MusicClient) -> None:
             if current.casefold() in name.casefold()
         ][:25]
 
-    @tree.command(
-        name="play", description="加入你所在的语音频道，按歌名、编号、已绑定链接或授权附件点歌"
-    )
+    @tree.command(name="play", description="加入你所在的语音频道，按歌名、编号、可用链接或授权附件点歌")
     @ac.describe(
         query="库内歌名、#编号或四平台单曲链接。附带音频时可填要绑定的链接",
         audio="你有权播放的音频文件",
@@ -222,7 +231,7 @@ def install(bot: MusicClient) -> None:
             track = await bot.ingest.reference(i.guild_id, query)
         else:
             raise ValueError("请填写 query 或附上 audio。title 只用于附件。")
-        if not track.path:
+        if not track.playable:
             return await reply(i, f"{describe(track)}\n{NEEDS_FILE}")
         await reply(i, f"{describe(track)}\n" + await enqueue(bot, i, [track]))
 
@@ -253,7 +262,7 @@ def install(bot: MusicClient) -> None:
     @ac.describe(keyword="歌名关键词", page="从 1 开始，每页 10 首")
     async def library(i: Interaction, keyword: str = "", page: int = 1):
         entries = lib.search(i.guild_id, keyword, 500)
-        await reply(i, page_of([describe(t) for t in entries], page, "曲库（最多 500 条）"))
+        await track_page(i, entries, page, "曲库（最多 500 条）")
 
     @lists.command(name="create", description="创建本服务器共享歌单，所有成员都能加歌")
     async def create(i: Interaction, name: str):
@@ -270,14 +279,12 @@ def install(bot: MusicClient) -> None:
         track = await bot.ingest.reference(i.guild_id, query)
         n = lib.add(i.guild_id, name, track.id)
         result = f"已加入「{safe(name)}」第 {n} 首。{describe(track)}"
-        await reply(i, result + ("" if track.path else "\n" + NEEDS_FILE))
+        await reply(i, result + ("" if track.playable else "\n" + NEEDS_FILE))
 
     @lists.command(name="show", description="按顺序查看歌单及音频绑定状态")
     @ac.autocomplete(name=list_choices)
     async def show(i: Interaction, name: str, page: int = 1):
-        await reply(
-            i, page_of([describe(t) for t in lib.tracks(i.guild_id, name)], page, safe(name)[:100])
-        )
+        await track_page(i, lib.tracks(i.guild_id, name), page, safe(name)[:100])
 
     @lists.command(name="list", description="浏览本服务器的共享歌单")
     async def all_lists(i: Interaction, page: int = 1):
@@ -297,6 +304,7 @@ def install(bot: MusicClient) -> None:
         if start > len(tracks) and tracks:
             raise ValueError(f"此歌单只有 {len(tracks)} 首。")
         batch = tracks[start - 1 : start - 1 + count]
+        batch = await bot.ingest.playable(i.guild_id, batch)
         message = await enqueue(bot, i, batch)
         if start - 1 + count < len(tracks):
             message += f" 可用 start:{start + count} 继续添加后面的歌曲。"
@@ -354,7 +362,7 @@ def install(bot: MusicClient) -> None:
             i,
             "**一起听歌**\n加入普通语音频道，用 /soundcheck 试音。\n"
             "用 /play 附上你有权播放的音频，或使用 /upload 先入库。用 /library 查找歌名和编号。\n"
-            "B站、Spotify、YouTube、SoundCloud 链接可直接收藏。用 /upload 的 link 或 /bind 绑定音频后，可用原链接点歌。\n"
+            "B站、Spotify、YouTube、SoundCloud 的链接可混合收藏。匹配到曲库音频即可点歌，待绑定的歌曲可用 /upload 或 /bind 补齐。\n"
             "用 /playlist create 建歌单，/playlist add 加歌，/playlist play 播放，/playlist show 查看。\n"
             "用 /queue 查看队列，/pause 暂停，/resume 继续，/skip 切歌，/shuffle 打乱，/stop 停播，/leave 退出。\n"
             f"各服务器独立。停播或暂停满 {bot.settings.idle_seconds} 秒后自动退出。",
