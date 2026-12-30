@@ -28,6 +28,10 @@ PAGE_SECONDS = 10
 PREVIEW_SECONDS = 30
 
 
+def _aborted(cancelled) -> bool:
+    return cancelled is not None and cancelled()
+
+
 async def fetch(
     client: aiohttp.ClientSession,
     reference: Reference,
@@ -36,6 +40,8 @@ async def fetch(
     cancelled=None,
 ) -> RemoteAudio | None:
     """Return the public preview clip for one track, or None when there is none."""
+    if _aborted(cancelled):
+        return None
     embed = EMBED_TEMPLATE.format(track=reference.source_id)
     try:
         async with asyncio.timeout(PAGE_SECONDS):
@@ -50,6 +56,8 @@ async def fetch(
                 async for chunk in response.content.iter_chunked(8192):
                     body.extend(chunk)
                     if len(body) > MAX_PAGE_BYTES:
+                        return None
+                    if _aborted(cancelled):
                         return None
     except (TimeoutError, aiohttp.ClientError):
         return None
@@ -69,11 +77,16 @@ async def fetch(
                         written += len(chunk)
                         if written > MAX_PREVIEW_BYTES:
                             return None
+                        if _aborted(cancelled):
+                            return None
                         out.write(chunk)
     except (TimeoutError, aiohttp.ClientError):
         target.unlink(missing_ok=True)
         return None
     if not 0 < target.stat().st_size <= MAX_PREVIEW_BYTES:
+        target.unlink(missing_ok=True)
+        return None
+    if _aborted(cancelled):
         target.unlink(missing_ok=True)
         return None
     # The clip has no usable title of its own. Keep the reference title.

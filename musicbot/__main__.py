@@ -120,12 +120,32 @@ async def check():
             print(
                 f"OK  discord.py {discord.__version__}  语音依赖和编码正常  {packets} 个 Opus 包  {len(commands)} 个顶层指令"
             )
-        # Report the platform fetch stack. YouTube needs a JavaScript runtime.
-        from .providers.remote import _javascript_runtime
+        # Report the platform fetch stack. It is optional, so a missing component is
+        # reported as such instead of being counted as a success.
+        from .providers.remote import javascript_runtime
 
-        runtime = _javascript_runtime()
-        name = next(iter(runtime), "none")
-        print(f"OK  平台抓取  yt-dlp 已就绪  JavaScript 运行时 {name}")
+        runtime = javascript_runtime()
+        if not fetch_enabled():
+            print("SKIP  平台抓取未启用  仅使用授权曲库")
+            return
+        try:
+            import yt_dlp  # noqa: F401
+        except ImportError:
+            raise ValueError(
+                "已启用平台抓取，但缺少 yt-dlp。请执行 uv sync --frozen --no-dev。"
+            ) from None
+        if not runtime:
+            raise ValueError("已启用平台抓取，但缺少 JavaScript 运行时（deno）。请重新执行 uv sync。")
+        name = next(iter(runtime))
+        print(f"OK  平台抓取已就绪  yt-dlp 可用  JavaScript 运行时 {name}")
+
+
+def fetch_enabled() -> bool:
+    """Whether the operator asked for public platform audio."""
+    try:
+        return Settings.load().fetch_platform
+    except ValueError:
+        return False
 
 
 def main():

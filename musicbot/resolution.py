@@ -79,7 +79,9 @@ class AudioResolver:
             try:
                 item = self.library.track(guild, track.id)
             except ValueError:
-                current[track.id] = replace(track, path=None, asset=None)
+                # A record that does not belong to this guild loses every media
+                # reference. It must not keep a playable path, file or stream.
+                current[track.id] = replace(track, path=None, asset=None, stream=None)
                 continue
             current[item.id] = item
             if item.url and not item.path:
@@ -103,5 +105,7 @@ class AudioResolver:
                         target = self.library.track(guild, match.track_id)
                         current[track_id] = replace(item, path=target.path)
                 except ValueError:
+                    # The record disappeared or belongs to another guild.
+                    current[track_id] = replace(item, path=None, asset=None, stream=None)
                     continue
         return [current[t.id] for t in tracks]

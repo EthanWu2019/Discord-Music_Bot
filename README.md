@@ -2,7 +2,7 @@
 
 加入普通语音频道，用 `/play` 点歌。不同 Discord 服务器可以同时播放，各自拥有独立的曲库、歌单和队列。播放结束、停止或暂停满 **20 分钟** 后，机器人默认自动离开。
 
-B站、Spotify、YouTube 和 SoundCloud 的单曲链接可以混合收藏。播放时使用你上传、导入或通过[音源接口](docs/providers.md)匹配的授权音频。授权曲库里没有对应音频时，机器人会抓取平台公开提供的音频：YouTube、B站和 SoundCloud 的公开音轨，以及 Spotify 官方 embed 页发布的短预览。只获取公开内容，不使用登录、Cookie 或账号令牌。
+B站、Spotify、YouTube 和 SoundCloud 的单曲链接可以混合收藏。播放时使用你上传、导入或通过[音源接口](docs/providers.md)匹配的授权音频。授权曲库里没有对应音频时，可以开启从平台获取公开音频：B站、YouTube 和 SoundCloud 的公开音轨，以及 Spotify 官方 embed 页发布的短预览。该能力**默认关闭**，开启方式见[音源接口](docs/providers.md)。
 
 ## 在自己的主机上运行
 
@@ -158,10 +158,13 @@ journalctl --user -u discord-music.service -n 50
 | `BUFFER_SECONDS` | `8` | 本地音频预读秒数。主机到 Discord 的网络中断仍可能影响收听。 |
 | `MAX_TRACK_SECONDS` | `1200` | 单首音频最大时长，单位为秒。 |
 | `GUILD_STORAGE_MB` | `1024` | 每个服务器的音频存储额度，单位为 MiB。 |
+| `PLATFORM_STORAGE_MB` | `512` | 每个服务器的平台下载缓存额度，单位为 MiB。与上传曲库分开。 |
 | `MUSIC_DATA_DIR` | `./data` | 曲库、歌单和音频目录。可使用独立的绝对路径。 |
 | `FETCH_TITLES` | `1` | 尝试查询公开标题。设为 `0` 可关闭。 |
+| `FETCH_PLATFORM` | `0` | 设为 `1` 时从平台获取公开音频。默认关闭，详见[音源接口](docs/providers.md)。 |
 
 - **更新与备份**　停止服务，备份整个数据目录和私有配置。执行 `git pull --ff-only`、`uv sync --frozen --no-dev` 和 `.venv/bin/python -m musicbot check`，通过后重新启动。曲库和歌单会保留，当前播放队列不会跨重启保留。
+- **回退到旧版本**　停止服务后，在代码目录执行 `git switch --detach <旧版本号>`，再用该版本的锁文件执行 `uv sync --frozen --no-dev`，确认 `.venv/bin/python -m musicbot check` 通过后重新启动。注意 `git merge --ff-only <旧版本号>` **不能**用来回退，Git 只会提示 `Already up to date.`。长期回退请改用 `git revert` 生成新提交。
 - **查看日志**　运行日志保存在数据目录下的 `logs/bot.log`。默认可执行 `tail -n 50 data/logs/bot.log` 查看近期记录。
 - **看不到指令**　确认已安装到目标服务器，成员有「使用应用程序命令」权限。检查服务日志中是否有登录或同步错误。
 - **机器人在线但听不到声音**　检查频道覆盖权限、服务器静音状态、主机的出站 UDP 和 FFmpeg 检查结果，再在空闲频道执行 `/soundcheck`。

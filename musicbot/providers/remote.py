@@ -7,6 +7,10 @@ normal FFmpeg pipeline, which only accepts a verified file descriptor.
 
 Only public content is fetched. Members-only, paid, private and DRM protected media is
 never requested, and no login, cookie or account token is used.
+
+Concurrency is counted by work that is really running. A cancelled or timed out
+request does not hand its slot back while its worker still runs, and a worker that
+outlives its caller is moved aside so a half written file can never be published.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import asyncio
 import logging
 import shutil
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +37,14 @@ RETRIES = 2
 FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
 # The stem of the produced file. The extractor appends the container extension.
 STEM = "audio"
+# How many extractions may really run at the same time. This counts running workers,
+# not waiting coroutines, so a cancelled request keeps its slot until the worker it
+# started has stopped.
+EXTRACT_WORKERS = 4
+# How long a worker may wait for a slot before it gives up.
+SLOT_WAIT_SECONDS = 5.0
+
+_SLOTS = threading.Semaphore(EXTRACT_WORKERS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +56,7 @@ class RemoteAudio:
     title: str
 
 
-def _javascript_runtime() -> dict[str, dict[str, Any]]:
+def javascript_runtime() -> dict[str, dict[str, Any]]:
     """Prefer deno. yt-dlp needs a JavaScript runtime to read YouTube signatures."""
     # A runtime shipped next to the interpreter wins over the ambient PATH.
     bundled = Path(sys.executable).parent / "deno"
@@ -56,7 +69,7 @@ def _javascript_runtime() -> dict[str, dict[str, Any]]:
     return {}
 
 
-def _options(directory: Path, *, cancelled) -> dict[str, Any]:
+def _options(directory: Path) -> dict[str, Any]:
     """A fixed option set. Nothing here comes from a Discord message."""
     return {
         "quiet": True,
@@ -72,19 +85,20 @@ def _options(directory: Path, *, cancelled) -> dict[str, Any]:
         "overwrites": True,
         "postprocessors": [],
         "max_filesize": MAX_BYTES,
-        "js_runtimes": _javascript_runtime(),
+        "js_runtimes": javascript_runtime(),
     }
 
 
-def _duration_guard(max_seconds: int):
-    """Reject oversized media before any bytes are transferred."""
-
-    def guard(info: dict[str, Any], *, incomplete: bool = False) -> None:
-        duration = info.get("duration")
-        if duration and duration > max_seconds:
-            raise RemoteAudioError(f"单曲时长超过 {max_seconds} 秒。")
-
-    return guard
+def _eligibility(info: dict[str, Any], max_seconds: int) -> str | None:
+    """Reject content this service must not play, before any media is transferred."""
+    if info.get("is_live"):
+        return "直播链接不支持播放。"
+    if info.get("availability") in {"private", "premium_only", "needs_auth"}:
+        return "该内容不是公开内容。"
+    duration = info.get("duration")
+    if duration and duration > max_seconds:
+        return f"单曲时长超过 {max_seconds} 秒。"
+    return None
 
 
 def _progress_hook(cancelled):
@@ -101,6 +115,101 @@ def _progress_hook(cancelled):
     return hook
 
 
+class _Workspace:
+    """Owns the working directory of one extraction.
+
+    A worker that outlives its caller is moved aside, so it can no longer publish
+    into the directory the caller inspects. The moved copy is removed once the
+    worker has stopped.
+    """
+
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self._lock = threading.Lock()
+        self._aside: Path | None = None
+
+    def quarantine(self) -> None:
+        """Move the directory aside so no further write can reach the caller's copy."""
+        with self._lock:
+            if self._aside is not None:
+                return
+            aside = self.directory.parent / f".quarantine-{self.directory.name}"
+            shutil.rmtree(aside, ignore_errors=True)
+            try:
+                self.directory.rename(aside)
+            except OSError:
+                return
+            self._aside = aside
+
+    def release(self) -> None:
+        """Remove the moved copy. Called when the worker has stopped."""
+        with self._lock:
+            aside = self._aside
+            self._aside = None
+        if aside is not None:
+            shutil.rmtree(aside, ignore_errors=True)
+
+
+def _settle(future: asyncio.Future[Any], error: BaseException | None, value: Any) -> None:
+    if future.done():
+        return
+    if error is not None:
+        future.set_exception(error)
+    else:
+        future.set_result(value)
+
+
+def _extract(
+    reference: Reference,
+    url: str,
+    directory: Path,
+    max_seconds: int,
+    cancelled,
+    reasons: list[str],
+) -> RemoteAudio:
+    """Blocking extraction. Runs in a worker thread that holds a real slot."""
+    import yt_dlp
+
+    def guard(info: dict[str, Any], *, incomplete: bool = False) -> str | None:
+        verdict = _eligibility(info, max_seconds)
+        if verdict is not None:
+            reasons.append(verdict)
+            return verdict
+        return None
+
+    options = _options(directory)
+    options["match_filter"] = guard
+    hook = _progress_hook(cancelled)
+    if hook is not None:
+        options["progress_hooks"] = [hook]
+    with yt_dlp.YoutubeDL(options) as extractor:
+        info = extractor.extract_info(url, download=True)
+    if not isinstance(info, dict):
+        raise RemoteAudioError(reasons[-1] if reasons else "平台没有返回可播放的音频。")
+    # The extractor names the file after the format it chose.
+    produced = sorted(directory.glob(f"{STEM}.*"))
+    if not produced:
+        raise RemoteAudioError("平台没有返回可播放的音频。")
+    path = produced[0]
+    size = path.stat().st_size
+    if not 0 < size <= MAX_BYTES:
+        path.unlink(missing_ok=True)
+        raise RemoteAudioError("音频文件为空或超过大小限制。")
+    title = info.get("title")
+    if not isinstance(title, str) or not title.strip():
+        title = reference.title
+    return RemoteAudio(reference, path, " ".join(title.split())[:160])
+
+
+def _take_slot(cancelled) -> bool:
+    """Wait for a real slot. Give up when the request is no longer wanted."""
+    while True:
+        if _SLOTS.acquire(timeout=SLOT_WAIT_SECONDS):
+            return True
+        if cancelled is not None and cancelled():
+            return False
+
+
 async def download(
     reference: Reference,
     url: str,
@@ -111,47 +220,46 @@ async def download(
 ) -> RemoteAudio:
     """Download the public audio for one reference into directory.
 
-    The caller owns the directory. Blocking extractor work runs in a worker thread so
-    the event loop keeps serving other guilds.
+    The caller owns the directory. A cancelled request leaves that directory empty:
+    the worker is moved aside and its copy is removed once the worker has stopped.
     """
     try:
-        import yt_dlp
+        import yt_dlp  # noqa: F401 - fail early with a clear message
     except ImportError as exc:
         raise RemoteAudioError("缺少 yt-dlp，无法获取平台音频。") from exc
+    reasons: list[str] = []
+    workspace = _Workspace(directory)
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Any] = loop.create_future()
 
-    def run() -> RemoteAudio:
-        options = _options(directory, cancelled=cancelled)
-        options["match_filter"] = _duration_guard(max_seconds)
-        hook = _progress_hook(cancelled)
-        if hook is not None:
-            options["progress_hooks"] = [hook]
-        with yt_dlp.YoutubeDL(options) as extractor:
-            info = extractor.extract_info(url, download=True)
-            if not isinstance(info, dict):
-                raise RemoteAudioError("平台没有返回可播放的音频。")
-            if info.get("is_live"):
-                raise RemoteAudioError("直播链接不支持播放。")
-            if info.get("availability") in {"private", "premium_only", "needs_auth"}:
-                raise RemoteAudioError("该内容不是公开内容。")
-        # The extractor names the file after the format it chose.
-        produced = sorted(directory.glob(f"{STEM}.*"))
-        if not produced:
-            raise RemoteAudioError("平台没有返回可播放的音频。")
-        path = produced[0]
-        size = path.stat().st_size
-        if not 0 < size <= MAX_BYTES:
-            path.unlink(missing_ok=True)
-            raise RemoteAudioError("音频文件为空或超过大小限制。")
-        title = info.get("title")
-        if not isinstance(title, str) or not title.strip():
-            title = reference.title
-        return RemoteAudio(reference, path, " ".join(title.split())[:160])
+    def worker() -> None:
+        if not _take_slot(cancelled):
+            loop.call_soon_threadsafe(_settle, future, RemoteAudioError("已取消。"), None)
+            workspace.release()
+            return
+        try:
+            value = _extract(reference, url, directory, max_seconds, cancelled, reasons)
+        except BaseException as exc:  # noqa: BLE001 - reported to the caller
+            loop.call_soon_threadsafe(_settle, future, exc, None)
+        else:
+            loop.call_soon_threadsafe(_settle, future, None, value)
+        finally:
+            # The slot and the working directory are only released once the worker
+            # has really stopped.
+            _SLOTS.release()
+            workspace.release()
 
+    threading.Thread(target=worker, daemon=True, name="platform-fetch").start()
     try:
-        return await asyncio.to_thread(run)
+        return await future
+    except asyncio.CancelledError:
+        # The worker keeps running and keeps its slot. Nothing it writes may reach
+        # the caller's directory, so that directory is moved aside first.
+        workspace.quarantine()
+        raise
     except RemoteAudioError:
         raise
     except Exception as exc:
         # Extractor errors can carry signed media URLs. Never log the message.
         log.warning("Platform fetch failed for %s (%s)", reference.key, type(exc).__name__)
-        raise RemoteAudioError("平台未提供可播放的公开音频。") from exc
+        raise RemoteAudioError(reasons[-1] if reasons else "平台未提供可播放的公开音频。") from exc

@@ -162,11 +162,24 @@ def transcode(
     *,
     max_seconds: int = 1200,
     max_storage_mb: int = 1024,
+    before_publish=None,
+    cache: str = "audio",
 ) -> Path:
-    """Blocking. Validate and atomically publish an upload inside this guild's cache."""
+    """Blocking. Validate and atomically publish an upload inside this guild's cache.
+
+    ``before_publish`` is called once, immediately before the cache entry is put in
+    place. Returning False aborts the publication and removes the temporary file, so a
+    request that is no longer wanted never adds an entry to the cache.
+
+    ``cache`` selects the cache tree. Uploaded audio lives in "audio" and is never
+    removed automatically. Platform audio lives in "platform", which holds only
+    reproducible downloads and has its own budget.
+    """
     if not isinstance(guild, int) or guild <= 0 or max_seconds <= 0 or max_storage_mb <= 0:
         raise ValueError("服务器或音频限制无效。")
-    folder = root.resolve() / "audio" / str(guild)
+    if not isinstance(cache, str) or not cache.isalnum():
+        raise ValueError("缓存目录无效。")
+    folder = root.resolve() / cache / str(guild)
     if folder.parent.is_symlink() or folder.is_symlink():
         raise ValueError("音频库不允许使用符号链接。")
     temp = None
@@ -191,6 +204,9 @@ def transcode(
                 temp = Path(dst.name)
                 _encode(upload, dst, max_seconds)
         _validate(temp, max_seconds)
+        # The request may have been superseded while the audio was encoded.
+        if before_publish is not None and not before_publish():
+            raise ValueError("已取消。")
         # Encode outside the lock. Only the final quota check and rename are serialized.
         with _CACHE_LOCK:
             used = sum(p.stat().st_size for p in folder.glob("*.opus") if p != target)

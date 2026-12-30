@@ -22,6 +22,7 @@ from .audio import MAX_INPUT_BYTES, transcode
 from .config import Settings
 from .library import Library, Track, normalize_url
 from .providers import DEFAULT_PROVIDERS, LibraryFile, PlatformAudio, ProviderRegistry
+from .providers.cache import prune, sweep_stale
 from .providers.catalog import open_asset
 from .resolution import AudioResolver
 
@@ -30,6 +31,8 @@ log = logging.getLogger(__name__)
 FETCH_SECONDS = 180
 # Never hold more than this many platform fetches at once across all guilds.
 FETCH_SLOTS = 4
+# A download directory older than this is left over from an earlier run.
+STALE_SECONDS = 3600
 
 
 async def metadata_title(
@@ -136,6 +139,8 @@ class Ingest:
         # Platform downloads are slower and heavier than a local file open.
         self.fetches = asyncio.Semaphore(FETCH_SLOTS)
         self.locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+        # A previous run may have left a download directory behind.
+        sweep_stale(self.settings.root, STALE_SECONDS)
 
     async def reference(self, guild: int, query: str) -> Track:
         track = self.lib.resolve(guild, query)
@@ -186,14 +191,21 @@ class Ingest:
             or stream.guild_id != guild
         ):
             raise ValueError("无效的平台音频请求。")
+        # The execution entry point honours the same switch as the matching one.
+        if not self.settings.fetch_platform:
+            raise ValueError("平台音频获取已停用。")
         reference = stream.reference
         provider = self.providers.get(reference.key)
         root = self.settings.root
         async with self._lock(guild), self.fetches:
             if cancelled is not None and cancelled():
                 raise ValueError("已取消。")
-            with tempfile.TemporaryDirectory(dir=root, prefix="fetch-") as folder:
-                destination = Path(folder)
+            # The temporary directory is owned by this call. A worker that outlives a
+            # timeout moves its own copy aside and removes it once it stops, so the
+            # directory is only removed here when the work really finished.
+            folder = Path(tempfile.mkdtemp(dir=root, prefix="fetch-"))
+            try:
+                destination = folder
                 try:
                     async with asyncio.timeout(FETCH_SECONDS):
                         fetched = await provider.fetch_audio(
@@ -201,24 +213,56 @@ class Ingest:
                         )
                 except TimeoutError:
                     raise ValueError("获取平台音频超时，请稍后重试。") from None
+                except asyncio.CancelledError:
+                    raise
                 if fetched is None:
+                    provider.remember(reference, False)
                     raise ValueError("该平台没有提供可播放的公开音频。")
+                provider.remember(reference, True)
+                # The provider must answer for the reference it was asked about and
+                # must stay inside the directory it was given.
+                if fetched.reference != reference:
+                    raise ValueError("平台返回的音频与请求不匹配。")
                 source = fetched.path
+                try:
+                    resolved = source.resolve()
+                    inside = resolved.parent == destination.resolve()
+                except OSError:
+                    raise ValueError("无法读取下载的音频。") from None
+                if not inside:
+                    raise ValueError("平台返回的音频不在本次下载目录内。")
                 try:
                     size = source.stat().st_size
                 except OSError:
                     raise ValueError("无法读取下载的音频。") from None
                 if not 0 < size <= MAX_INPUT_BYTES:
                     raise ValueError("下载的音频为空或超过大小限制。")
+                # A request that is no longer wanted must not publish anything.
+                if cancelled is not None and cancelled():
+                    raise ValueError("已取消。")
                 # The transcoder reads a verified descriptor of a local regular file.
+                # The request is checked again right before the cache entry is put in
+                # place, so a superseded request never adds one.
+                # Make room in the platform cache first. Only entries that the bot
+                # can download again are removed, never the uploaded library.
+                platform_folder = root / "platform" / str(guild)
+                prune(platform_folder, self.settings.platform_storage_mb)
                 path = await asyncio.to_thread(
                     transcode,
                     source,
                     root,
                     guild,
                     max_seconds=self.settings.max_seconds,
-                    max_storage_mb=self.settings.max_storage_mb,
+                    max_storage_mb=self.settings.platform_storage_mb,
+                    before_publish=(None if cancelled is None else (lambda: not cancelled())),
+                    cache="platform",
                 )
+                if cancelled is not None and cancelled():
+                    # The audio was cached but is no longer wanted. Keep the cache entry
+                    # so a later request can reuse it, and report the cancellation.
+                    raise ValueError("已取消。")
+            finally:
+                shutil.rmtree(folder, ignore_errors=True)
             return path
 
     async def upload(

@@ -20,8 +20,13 @@ class Settings:
     buffer_seconds: int = 8
     max_seconds: int = 1200
     max_storage_mb: int = 1024
+    # Platform downloads live in their own cache and have their own budget, so they
+    # never take space away from the uploaded library.
+    platform_storage_mb: int = 512
     metadata: bool = True
-    fetch_platform: bool = True
+    # Fetching public platform audio is opt-in. An existing deployment keeps its
+    # current behaviour until the operator turns this on.
+    fetch_platform: bool = False
 
     @classmethod
     def load(cls) -> Settings:
@@ -46,8 +51,9 @@ class Settings:
             buffer_seconds=number("BUFFER_SECONDS", 8, 1, 120),
             max_seconds=number("MAX_TRACK_SECONDS", 1200, 1, 7200),
             max_storage_mb=number("GUILD_STORAGE_MB", 1024, 1, 102400),
+            platform_storage_mb=number("PLATFORM_STORAGE_MB", 512, 1, 102400),
             metadata=conf.get("FETCH_TITLES", "1") == "1",
-            fetch_platform=conf.get("FETCH_PLATFORM", "1") == "1",
+            fetch_platform=conf.get("FETCH_PLATFORM", "0") == "1",
         )
 
 

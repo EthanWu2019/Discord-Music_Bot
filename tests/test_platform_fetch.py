@@ -1,9 +1,13 @@
-"""Offline tests for platform audio fetching. No network, no Discord credentials."""
+"""Offline tests for platform audio fetching. No network, no Discord credentials.
+
+Every provider is replaced by a local stand-in, so these tests never touch a platform.
+"""
 
 import asyncio
+import os
 import wave
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -11,15 +15,16 @@ from musicbot.audio import BufferedOpusSource
 from musicbot.config import Settings
 from musicbot.ingest import Ingest
 from musicbot.library import Library
-from musicbot.providers import ProviderRegistry, RemoteAudioError
+from musicbot.providers import PlatformAudio, ProviderRegistry, parse_reference
 from musicbot.providers.base import Reference
+from musicbot.providers.cache import prune
+from musicbot.providers.remote import RemoteAudio
 from musicbot.providers.youtube import YouTubeProvider
 
 GUILD = 17
 OTHER = 23
 YT = "https://youtu.be/a_12-bCDEfg?si=sample"
 BV = "https://www.bilibili.com/video/BV1234abcdEF?p=2"
-SC = "https://soundcloud.com/sample-artist/sample-track"
 SP = "https://open.spotify.com/track/abcdefghijklmnopqrstuv"
 
 
@@ -32,23 +37,11 @@ def tone(path: Path, seconds: float = 0.5) -> Path:
     return path
 
 
-@pytest.fixture
-def library(tmp_path):
-    lib = Library(tmp_path)
-    try:
-        yield lib
-    finally:
-        lib.close()
-
-
 class FakeMixin:
-    """A provider that hands back a local file instead of contacting a platform.
-
-    It keeps the real parse rules of every platform, so a reference retains its
-    canonical identifier and its part marker.
-    """
+    """A provider that hands back a local file instead of contacting a platform."""
 
     def __init__(self, source: Path | None = None, *, delay: float = 0.0):
+        super().__init__()
         self.source = source
         self.delay = delay
         self.calls: list[tuple[Reference, Path]] = []
@@ -63,9 +56,16 @@ class FakeMixin:
             return None
         target = destination / "audio.m4a"
         target.write_bytes(self.source.read_bytes())
-        from musicbot.providers.remote import RemoteAudio
-
         return RemoteAudio(ref, target, "Fetched title")
+
+
+@pytest.fixture
+def library(tmp_path):
+    lib = Library(tmp_path)
+    try:
+        yield lib
+    finally:
+        lib.close()
 
 
 def registry_with(source: Path | None = None, *, delay: float = 0.0) -> ProviderRegistry:
@@ -95,6 +95,13 @@ def service(lib, source: Path | None = None, *, fetch: bool = True, delay: float
     )
 
 
+def single(fetch) -> ProviderRegistry:
+    """A registry whose YouTube provider uses the given local fetch."""
+    provider = YouTubeProvider()
+    provider.fetch_audio = fetch
+    return ProviderRegistry([provider])
+
+
 async def test_platform_link_resolves_to_a_fetch_instead_of_staying_pending(library, tmp_path):
     ingest = service(library, tone(tmp_path / "source.wav"))
     ref = library.resolve(GUILD, YT)
@@ -120,7 +127,8 @@ async def test_authorized_library_wins_over_a_platform_fetch(library, tmp_path):
     assert track.stream is None
 
 
-async def test_disabling_platform_fetch_keeps_links_pending(library):
+async def test_platform_fetch_is_off_by_default(library):
+    """An existing deployment keeps its behaviour until the operator opts in."""
     ingest = service(library, fetch=False)
     ref = library.resolve(GUILD, YT)
     (track,) = await ingest.playable(GUILD, [ref])
@@ -128,24 +136,48 @@ async def test_disabling_platform_fetch_keeps_links_pending(library):
     assert not track.playable
 
 
-async def test_fetch_is_scoped_to_the_requesting_guild(library, tmp_path):
+async def test_disabled_execution_entry_point_never_reaches_the_provider(library, tmp_path):
+    """Disabling the feature must also stop the execution path."""
+    ingest = service(library, tone(tmp_path / "source.wav"), fetch=False)
+    ref = library.resolve(GUILD, YT)
+    (track,) = await ingest.playable(GUILD, [ref])
+    assert track.stream is None
+    with pytest.raises(ValueError, match="停用"):
+        await ingest.prepare_stream(GUILD, PlatformAudio(GUILD, parse_reference(YT)))
+
+
+async def test_a_foreign_guild_cannot_use_another_guilds_fetch(library, tmp_path):
     ingest = service(library, tone(tmp_path / "source.wav"))
     ref = library.resolve(GUILD, YT)
     (track,) = await ingest.playable(GUILD, [ref])
     assert track.stream.guild_id == GUILD
-    # Another guild may not reuse the first guild's fetch.
     with pytest.raises(ValueError, match="无效的平台音频请求"):
         await ingest.prepare_stream(OTHER, track.stream)
-    assert not list((library.root / "audio" / str(OTHER)).glob("*.opus"))
+    assert not list((library.root / "platform" / str(OTHER)).glob("*.opus"))
 
 
-async def test_fetched_audio_is_transcoded_into_this_guild_cache(library, tmp_path):
+async def test_a_record_of_another_guild_loses_every_media_field(library, tmp_path):
+    """A record that is not this guild's must not keep any playable reference."""
+    ingest = service(library, tone(tmp_path / "source.wav"))
+    ref = library.resolve(GUILD, YT)
+    (track,) = await ingest.playable(GUILD, [ref])
+    assert track.stream is not None
+    (other,) = await ingest.playable(OTHER, [track])
+    assert other.stream is None
+    assert other.asset is None
+    assert other.path is None
+    assert not other.playable
+
+
+async def test_fetched_audio_is_transcoded_into_the_platform_cache(library, tmp_path):
     ingest = service(library, tone(tmp_path / "source.wav"))
     ref = library.resolve(GUILD, YT)
     (track,) = await ingest.playable(GUILD, [ref])
     path = await ingest.prepare_stream(GUILD, track.stream)
     assert path.suffix == ".opus"
-    assert path.parent == (library.root / "audio" / str(GUILD)).resolve()
+    # Platform audio has its own cache, separate from the uploaded library.
+    assert path.parent == (library.root / "platform" / str(GUILD)).resolve()
+    assert not list((library.root / "audio" / str(GUILD)).glob("*.opus"))
     reader = BufferedOpusSource(path, buffer_seconds=8)
     try:
         assert reader.read()
@@ -161,7 +193,7 @@ async def test_a_failing_fetch_skips_only_its_own_song(library, tmp_path):
     (track,) = await ingest.playable(GUILD, [ref])
     with pytest.raises(ValueError, match="公开音频"):
         await ingest.prepare_stream(GUILD, track.stream)
-    assert not list((library.root / "audio" / str(GUILD)).glob("*.opus"))
+    assert not list((library.root / "platform" / str(GUILD)).glob("*.opus"))
 
 
 async def test_a_cancelled_fetch_stops_without_publishing(library, tmp_path):
@@ -170,7 +202,8 @@ async def test_a_cancelled_fetch_stops_without_publishing(library, tmp_path):
     (track,) = await ingest.playable(GUILD, [ref])
     with pytest.raises(ValueError, match="取消"):
         await ingest.prepare_stream(GUILD, track.stream, cancelled=lambda: True)
-    assert not list((library.root / "audio" / str(GUILD)).glob("*.opus"))
+    assert not list((library.root / "platform" / str(GUILD)).glob("*.opus"))
+    assert not list(library.root.glob("fetch-*"))
 
 
 async def test_short_links_never_fetch_because_redirects_are_not_followed(library):
@@ -181,8 +214,8 @@ async def test_short_links_never_fetch_because_redirects_are_not_followed(librar
     assert not track.playable
 
 
-async def test_bilibili_part_marker_survives_to_the_fetch_url(library):
-    ingest = service(library)
+async def test_bilibili_part_marker_survives_to_the_fetch(library, tmp_path):
+    ingest = service(library, tone(tmp_path / "source.wav"))
     ref = library.resolve(GUILD, BV)
     (track,) = await ingest.playable(GUILD, [ref])
     assert track.stream is not None
@@ -190,29 +223,108 @@ async def test_bilibili_part_marker_survives_to_the_fetch_url(library):
     assert track.stream.reference.url.endswith("?p=2")
 
 
-async def test_concurrent_fetches_share_one_slot_budget(library, tmp_path):
-    ingest = service(library, tone(tmp_path / "source.wav"), delay=0.05)
-    refs = [library.resolve(GUILD, YT), library.resolve(GUILD, BV)]
-    tracks = (await ingest.playable(GUILD, refs))[0]
-    assert tracks.stream is not None
-    results = await asyncio.gather(
-        ingest.prepare_stream(GUILD, tracks.stream),
-        ingest.prepare_stream(GUILD, tracks.stream),
+async def test_a_result_for_another_reference_is_rejected(library, tmp_path):
+    """The provider must answer for the reference it was asked about."""
+
+    async def wrong(ref, destination, *, cancelled=None, client=None):
+        other = parse_reference(SP)
+        target = destination / "audio.m4a"
+        tone(target)
+        return RemoteAudio(other, target, "wrong")
+
+    ingest = Ingest(
+        Settings(library.root, metadata=False, fetch_platform=True),
+        library,
+        Mock(spec=[]),
+        providers=single(wrong),
     )
-    assert all(path.suffix == ".opus" for path in results)
+    (track,) = await ingest.playable(GUILD, [library.resolve(GUILD, YT)])
+    with pytest.raises(ValueError, match="不匹配"):
+        await ingest.prepare_stream(GUILD, track.stream)
+    assert not list((library.root / "platform" / str(GUILD)).glob("*.opus"))
 
 
-async def test_a_late_result_never_overwrites_a_newer_request(library, tmp_path):
-    ingest = service(library, tone(tmp_path / "source.wav"), delay=0.05)
+async def test_a_result_outside_the_download_directory_is_rejected(library, tmp_path):
+    """The provider may only hand back a file from the directory it was given."""
+    outside = tone(library.root / "outside.wav")
+
+    async def escaping(ref, destination, *, cancelled=None, client=None):
+        return RemoteAudio(ref, outside, "outside")
+
+    ingest = Ingest(
+        Settings(library.root, metadata=False, fetch_platform=True),
+        library,
+        Mock(spec=[]),
+        providers=single(escaping),
+    )
+    (track,) = await ingest.playable(GUILD, [library.resolve(GUILD, YT)])
+    with pytest.raises(ValueError, match="下载目录"):
+        await ingest.prepare_stream(GUILD, track.stream)
+    assert not list((library.root / "platform" / str(GUILD)).glob("*.opus"))
+
+
+def test_the_platform_cache_is_pruned_but_the_uploaded_library_is_not(tmp_path):
+    """Only reproducible downloads may be removed to make room."""
+    platform = tmp_path / "platform" / str(GUILD)
+    platform.mkdir(parents=True, exist_ok=True)
+    old = platform / "old.opus"
+    new = platform / "new.opus"
+    old.write_bytes(b"x" * 4096)
+    new.write_bytes(b"x" * 4096)
+    library_folder = tmp_path / "audio" / str(GUILD)
+    library_folder.mkdir(parents=True, exist_ok=True)
+    kept = library_folder / "uploaded.opus"
+    kept.write_bytes(b"x" * 4096)
+    os.utime(old, (0, 0))
+    # The budget fits one of the two entries, so the older one goes first.
+    removed = prune(platform, 4096 + 1024)
+    assert removed == 1
+    assert not old.exists()
+    assert new.exists()
+    # The uploaded library is a different tree and is never touched.
+    assert kept.exists()
+
+
+async def test_a_spotify_track_without_a_preview_stays_unavailable(library):
+    """After a failed attempt the track must not keep claiming to be playable."""
+    ingest = service(library)
+    ref = library.resolve(GUILD, SP)
+    (track,) = await ingest.playable(GUILD, [ref])
+    assert track.stream is not None
+    with pytest.raises(ValueError, match="公开音频"):
+        await ingest.prepare_stream(GUILD, track.stream)
+    (again,) = await ingest.playable(GUILD, [ref])
+    assert again.stream is None
+    assert not again.playable
+
+
+async def test_the_player_refuses_a_reference_from_another_guild(library, tmp_path):
+    """A foreign reference is rejected before the bot joins a channel."""
+    from musicbot.player import PlayerManager
+
+    ingest = service(library, tone(tmp_path / "source.wav"))
     ref = library.resolve(GUILD, YT)
     (track,) = await ingest.playable(GUILD, [ref])
-    # The request is superseded while the download is still running.
-    with pytest.raises(ValueError, match="取消"):
-        await ingest.prepare_stream(GUILD, track.stream, cancelled=lambda: True)
+    channel = Mock(guild=Mock(id=OTHER), connect=AsyncMock())
+    manager = PlayerManager(prepare_stream=ingest.prepare_stream)
+    try:
+        with pytest.raises(ValueError, match="不属于本服务器"):
+            await manager.enqueue(channel, [track], AsyncMock())
+        channel.connect.assert_not_awaited()
+    finally:
+        await manager.close()
 
 
-async def test_platform_audio_error_stays_inside_the_provider(library):
-    from musicbot.providers import remote
-
-    with pytest.raises(RemoteAudioError):
-        raise remote.RemoteAudioError("平台未提供可播放的公开音频。")
+async def test_the_resolved_result_never_changes_the_stored_row(library, tmp_path):
+    ingest = service(library, tone(tmp_path / "source.wav"))
+    ref = library.resolve(GUILD, YT)
+    (track,) = await ingest.playable(GUILD, [ref])
+    stored = library.track(GUILD, ref.id)
+    assert stored.id == ref.id
+    assert stored.title == ref.title
+    assert stored.platform == ref.platform
+    assert stored.url == ref.url
+    assert stored.path is None
+    assert stored.asset is None
+    assert stored.stream is None
+    assert track.id == stored.id

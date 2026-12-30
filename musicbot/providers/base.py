@@ -61,6 +61,8 @@ class PlatformAudio:
 
     guild_id: int
     reference: Reference
+    # True when a previous attempt found no public audio for this reference.
+    unavailable: bool = False
 
 
 AudioMatch = LibraryMatch | LibraryFile | PlatformAudio
@@ -112,6 +114,10 @@ class Provider(ABC):
     def can_fetch(self, ref: Reference) -> bool:
         """Whether this platform can serve public audio for this reference."""
         return False
+
+    def remember(self, ref: Reference, available: bool) -> None:
+        """Record what a previous attempt found, so the status stays honest."""
+        return None
 
     async def fetch_audio(
         self,
