@@ -67,17 +67,24 @@ async def fetch(
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(8192):
                     body.extend(chunk)
-                    if len(body) > MAX_PAGE_BYTES:
-                        return None
                     if _aborted(cancelled):
                         raise RemoteAudioTemporary("已取消。")
+                    if len(body) > MAX_PAGE_BYTES:
+                        raise RemoteAudioTemporary(TEMPORARY)
     except TimeoutError:
         raise RemoteAudioTemporary(TEMPORARY) from None
     except aiohttp.ClientError as exc:
         raise RemoteAudioTemporary(TEMPORARY) from exc
+    # Cancellation may arrive during the final read or context exit, without
+    # giving the loop another chunk. Incomplete responses are inconclusive.
+    if _aborted(cancelled):
+        raise RemoteAudioTemporary("已取消。")
     match = PREVIEW_PATTERN.search(body.decode("utf-8", "replace"))
     if match is None:
-        # The page answered and simply carries no preview. This is a lasting answer.
+        # Generic error pages (even with HTTP 200) and truncated bodies
+        # cannot establish anything about the requested track.
+        if reference.source_id.encode() not in body or b"</html>" not in body.lower():
+            raise RemoteAudioTemporary(TEMPORARY)
         return None
     preview = match.group(0)
     target = destination / "preview.mp3"
@@ -90,11 +97,14 @@ async def fetch(
                 with target.open("wb") as out:
                     async for chunk in response.content.iter_chunked(65536):
                         written += len(chunk)
-                        if written > MAX_PREVIEW_BYTES:
-                            return None
                         if _aborted(cancelled):
                             raise RemoteAudioTemporary("已取消。")
+                        if written > MAX_PREVIEW_BYTES:
+                            raise RemoteAudioTemporary(TEMPORARY)
                         out.write(chunk)
+    except RemoteAudioTemporary:
+        target.unlink(missing_ok=True)
+        raise
     except TimeoutError:
         target.unlink(missing_ok=True)
         raise RemoteAudioTemporary(TEMPORARY) from None
@@ -103,7 +113,7 @@ async def fetch(
         raise RemoteAudioTemporary(TEMPORARY) from exc
     if not 0 < target.stat().st_size <= MAX_PREVIEW_BYTES:
         target.unlink(missing_ok=True)
-        return None
+        raise RemoteAudioTemporary(TEMPORARY)
     if _aborted(cancelled):
         target.unlink(missing_ok=True)
         raise RemoteAudioTemporary("已取消。")

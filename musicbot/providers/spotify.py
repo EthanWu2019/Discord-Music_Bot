@@ -5,7 +5,8 @@ import time
 from pathlib import Path
 from urllib.parse import SplitResult
 
-from .base import Provider, Reference, TitleRequest, invalid_url
+from .base import Provider, Reference, RemoteAudioTemporary, TitleRequest, invalid_url
+from .preview import TEMPORARY
 from .preview import fetch as fetch_preview
 from .remote import RemoteAudio
 
@@ -48,13 +49,13 @@ class SpotifyProvider(Provider):
     def can_fetch(self, ref: Reference) -> bool:
         # A track that was found to have no preview stays unavailable. Repeating the
         # request would fetch the same public embed page again for the same result.
-        return not self._expired(0, ref.source_id)
+        return not self._unavailable(0, ref.source_id)
 
     def can_fetch_for(self, ref: Reference, guild_id: int) -> bool:
         # The record is per guild, so one guild cannot silence a track for another.
         if not self.can_fetch(ref):
             return False
-        return not self._expired(guild_id, ref.source_id)
+        return not self._unavailable(guild_id, ref.source_id)
 
     def remember(self, ref: Reference, available: bool) -> None:
         self.remember_for(ref, available, 0)
@@ -70,12 +71,12 @@ class SpotifyProvider(Provider):
             oldest = min(self._without_preview, key=lambda k: self._without_preview[k])
             self._without_preview.pop(oldest, None)
 
-    def _expired(self, guild_id: int, source_id: str) -> bool:
+    def _unavailable(self, guild_id: int, source_id: str) -> bool:
         key = (guild_id, source_id)
         stamp = self._without_preview.get(key)
         if stamp is None:
             return False
-        if time.monotonic() - stamp > UNAVAILABLE_SECONDS:
+        if time.monotonic() - stamp >= UNAVAILABLE_SECONDS:
             self._without_preview.pop(key, None)
             return False
         return True
@@ -85,5 +86,5 @@ class SpotifyProvider(Provider):
     ) -> RemoteAudio | None:
         # Spotify publishes a short preview clip, never a full public track stream.
         if client is None:
-            return None
+            raise RemoteAudioTemporary(TEMPORARY)
         return await fetch_preview(client, ref, destination, cancelled=cancelled)

@@ -43,8 +43,8 @@ TEMPORARY_MESSAGE = "平台暂时无法提供该音频，请稍后重试。"
 # not waiting coroutines, so a cancelled request keeps its slot until the worker it
 # started has stopped.
 EXTRACT_WORKERS = 4
-# How long a worker may wait for a slot before it gives up.
-SLOT_WAIT_SECONDS = 5.0
+# Poll cancellation even if every slot remains occupied.
+SLOT_WAIT_SECONDS = 0.25
 
 _SLOTS = threading.Semaphore(EXTRACT_WORKERS)
 
@@ -160,12 +160,16 @@ class _Workspace:
             self._aside = aside
 
     def release(self) -> None:
-        """Remove the moved copy. Called when the worker has stopped."""
+        """Clean both names once a detached worker has stopped writing."""
         with self._lock:
             self._finished = True
             aside = self._aside
             self._aside = None
         if aside is not None:
+            # A blocking operation may have retained the original pathname
+            # and recreated it after the caller cleaned up. Both names belong
+            # to this one randomly allocated private directory.
+            shutil.rmtree(self.directory, ignore_errors=True)
             shutil.rmtree(aside, ignore_errors=True)
 
 
@@ -220,20 +224,6 @@ def _extract(
     return RemoteAudio(reference, path, " ".join(title.split())[:160])
 
 
-def _take_slot(cancelled) -> bool:
-    """Wait for a real slot. Give up when the request is no longer wanted."""
-    while True:
-        if _SLOTS.acquire(timeout=SLOT_WAIT_SECONDS):
-            # The slot is held now. Check once more before any work starts, so a
-            # request that timed out while it was waiting never begins.
-            if cancelled is not None and cancelled():
-                _SLOTS.release()
-                return False
-            return True
-        if cancelled is not None and cancelled():
-            return False
-
-
 async def download(
     reference: Reference,
     url: str,
@@ -255,30 +245,41 @@ async def download(
     workspace = _Workspace(directory)
     loop = asyncio.get_running_loop()
     future: asyncio.Future[Any] = loop.create_future()
+    # The deadline belongs to this coroutine. It must also stop the worker
+    # when there is no player callback, or the queue has not advanced yet.
+    stopped = threading.Event()
+
+    def obsolete() -> bool:
+        return stopped.is_set() or (cancelled is not None and cancelled())
 
     def worker() -> None:
-        if not _take_slot(cancelled):
-            loop.call_soon_threadsafe(_settle, future, RemoteAudioTemporary("已取消。"), None)
-            workspace.release()
-            return
+        error = value = None
         try:
-            value = _extract(reference, url, directory, max_seconds, cancelled, reasons)
+            while not _SLOTS.acquire(timeout=SLOT_WAIT_SECONDS):
+                if obsolete():
+                    raise RemoteAudioTemporary("已取消。")
+            try:
+                if obsolete():
+                    raise RemoteAudioTemporary("已取消。")
+                value = _extract(reference, url, directory, max_seconds, obsolete, reasons)
+            finally:
+                _SLOTS.release()
         except BaseException as exc:  # noqa: BLE001 - reported to the caller
-            loop.call_soon_threadsafe(_settle, future, exc, None)
-        else:
-            loop.call_soon_threadsafe(_settle, future, None, value)
+            error = exc
         finally:
-            # The slot and the working directory are only released once the worker
-            # has really stopped.
-            _SLOTS.release()
             workspace.release()
+        if not stopped.is_set():
+            try:
+                loop.call_soon_threadsafe(_settle, future, error, value)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
 
     threading.Thread(target=worker, daemon=True, name="platform-fetch").start()
     try:
         return await future
     except asyncio.CancelledError:
-        # The worker keeps running and keeps its slot. Nothing it writes may reach
-        # the caller's directory, so that directory is moved aside first.
+        stopped.set()
         workspace.quarantine()
         raise
     except RemoteAudioError:

@@ -17,33 +17,23 @@ import discord
 
 from .audio import BufferedOpusSource
 from .library import Track
-from .providers import LibraryFile, PlatformAudio
+from .providers import LibraryFile, PlatformAudio, RemoteAudioError, RemoteAudioTemporary
 from .voice import MusicVoiceClient, counters, voice_block, wait_ready
 
 log = logging.getLogger(__name__)
 Notify = Callable[[str], Awaitable[None]]
 
 
-def _safe_reason(error: Exception | None) -> str:
-    """The message a user may see about a failed preparation.
-
-    Only the messages this application wrote itself are shown. An exception from a
-    platform may carry a signed address or a credential, so it is never passed on.
-    """
-    if error is None:
-        return ""
-    from .providers.base import RemoteAudioError
-
-    if isinstance(error, RemoteAudioError):
-        message = str(error).strip()
-        # A cancelled request is not worth a message. The queue moved on.
-        if message.startswith("已取消"):
-            return ""
-        # A message this application produced is a fixed sentence. Anything else is
-        # dropped rather than shown.
-        if message and len(message) <= 60 and "\n" not in message and "://" not in message:
-            return f"{message}，"
-    return ""
+def _safe_reason(error: Exception | None) -> str | None:
+    """Use fixed public messages only. A cancelled request needs no notification."""
+    if isinstance(error, ValueError) and error.args == ("已取消。",):
+        return None
+    # Older providers used the base exception for the standard retry hint.
+    if isinstance(error, RemoteAudioTemporary) or (
+        isinstance(error, RemoteAudioError) and error.args == ("平台暂时无法提供该音频，请稍后重试。",)
+    ):
+        return "暂时无法播放，已跳过。请稍后重试。"
+    return "播放失败，已跳过。"
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -60,6 +50,7 @@ class _Session:
     voice: discord.VoiceClient
     pending: deque[_Request] = field(default_factory=deque)
     now: _Request | None = None
+    preparing: asyncio.Task[None] | None = None
     idle: asyncio.Task[None] | None = None
     loading: asyncio.Lock = field(default_factory=asyncio.Lock)
     settling: bool = True
@@ -170,8 +161,16 @@ class PlayerManager:
                 self._advance(session)
             return len(session.pending) + 1
 
+    @staticmethod
+    def _cancel_preparation(session: _Session) -> None:
+        task, session.preparing = session.preparing, None
+        # A failure may advance the queue from inside this very task.
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
     def _advance(self, session: _Session) -> None:
         self._cancel_idle(session)
+        self._cancel_preparation(session)
         session.now = session.pending.popleft() if session.pending else None
         if session.now:
             self._spawn(self._start(session, session.now))
@@ -183,9 +182,11 @@ class PlayerManager:
             return
         path = item.track.path
         if path is None and item.track.stream is not None:
-            # Keep slow library work out of the voice prefetch lock. After a skip,
-            # the next cached song can start even while the old file is being prepared.
+            # Interrupt a pending network wait on skip/stop, without cancelling
+            # the voice handoff or a later request that reuses the same track.
             assert self.prepare_stream is not None
+            task = asyncio.current_task()
+            session.preparing = task
             try:
                 path = await self.prepare_stream(
                     session.guild_id,
@@ -195,6 +196,9 @@ class PlayerManager:
             except Exception as exc:  # noqa: BLE001 - isolate the fetch to this request
                 self._finished(session, item, exc)
                 return
+            finally:
+                if session.preparing is task:
+                    session.preparing = None
             if session.now is not item:
                 return
         elif path is None:
@@ -276,6 +280,10 @@ class PlayerManager:
     def _finished(self, session: _Session, item: _Request, error: Exception | None) -> None:
         if session.now is not item:
             return  # skipped, stopped, disconnected, or already advanced
+        reason = _safe_reason(error)
+        if reason is None:
+            self._advance(session)
+            return
         if not session.voice.is_connected() and not item.retried:
             # A transport failure beyond discord.py's own reconnect window can
             # terminate its player without an error. Retry the interrupted item once.
@@ -288,11 +296,7 @@ class PlayerManager:
                 item.track.id,
                 type(error).__name__ if error else "disconnected",
             )
-            reason = _safe_reason(error)
-            if reason:
-                self._spawn(self._notify(item, f"歌曲 #{item.track.id} {reason}已跳过。"))
-            else:
-                self._spawn(self._notify(item, f"歌曲 #{item.track.id} 播放失败，已跳过。"))
+            self._spawn(self._notify(item, f"歌曲 #{item.track.id} {reason}"))
         self._advance(session)
 
     @staticmethod
@@ -360,6 +364,7 @@ class PlayerManager:
     async def _leave(self, session: _Session, *, external: bool = False) -> None:
         self._sessions.pop(session.guild_id, None)
         self._cancel_idle(session)
+        self._cancel_preparation(session)
         session.pending.clear()
         session.now = None
         session.voice.stop()

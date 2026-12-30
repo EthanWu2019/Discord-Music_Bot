@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from pathlib import Path
 from typing import BinaryIO
@@ -19,7 +19,7 @@ from typing import BinaryIO
 import discord
 from discord.oggparse import OggError, OggPage
 
-from .providers.cache import verify_folder
+from .providers.cache import publish, verify_folder
 
 MAX_INPUT_BYTES = 100 * 1024**2
 _FORMATS = "mp3,aac,wav,flac,aiff,ogg,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm"
@@ -164,36 +164,27 @@ def transcode(
     *,
     max_seconds: int = 1200,
     max_storage_mb: int = 1024,
-    before_publish=None,
+    before_publish: Callable[[], bool] | None = None,
     cache: str = "audio",
-    evict=None,
 ) -> Path:
     """Blocking. Validate and atomically publish an upload inside this guild's cache.
 
-    ``before_publish`` is called once, immediately before the cache entry is put in
-    place. Returning False aborts the publication and removes the temporary file, so a
-    request that is no longer wanted never adds an entry to the cache.
-
-    ``cache`` selects the cache tree. Uploaded audio lives in "audio" and is never
-    removed automatically. Platform audio lives in "platform", which holds only
-    reproducible downloads and has its own budget.
-
-    ``evict`` is an optional callable that makes room in the cache. It is called
-    inside the publish lock, with the size of the new file and the size of the entry
-    that is replaced. It is only called when the cache would not fit otherwise.
+    ``before_publish`` is a repeatable eligibility check. A false result aborts
+    publication even if the request was superseded during quota accounting.
+    Only the platform cache is eligible for automatic eviction.
     """
     if not isinstance(guild, int) or guild <= 0 or max_seconds <= 0 or max_storage_mb <= 0:
         raise ValueError("服务器或音频限制无效。")
     if not isinstance(cache, str) or not cache.isalnum():
         raise ValueError("缓存目录无效。")
-    folder = root.resolve() / cache / str(guild)
+    root = root.resolve()
+    folder = root / cache / str(guild)
     # The layout is verified before anything is listed, written or removed. A
     # symbolic link here could point the cache at the uploaded library.
-    verify_folder(folder, root=root.resolve(), create=True)
+    verify_folder(folder, root=root, create=True)
     limit_bytes = max_storage_mb * 1024**2
     temp = None
     try:
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         # A library file arrives through an already verified, directory-scoped descriptor.
         with _open_regular(source) if isinstance(source, Path) else nullcontext(source) as upload:
             info = os.fstat(upload.fileno())
@@ -215,24 +206,7 @@ def transcode(
         _validate(temp, max_seconds)
         # Encode outside the lock. Only the final quota check and rename are serialized.
         with _CACHE_LOCK:
-            # The request is checked again inside the lock, so a request that was
-            # superseded while it waited for the lock never publishes anything.
-            if before_publish is not None and not before_publish():
-                raise ValueError("已取消。")
-            new_size = temp.stat().st_size
-            replaced = target.stat().st_size if target.is_file() else 0
-            used = sum(p.stat().st_size for p in folder.glob("*.opus") if p != target)
-            if used + new_size > limit_bytes:
-                if evict is None:
-                    raise ValueError("本服务器音频库空间不足，请联系管理员。")
-                # Make room for the new entry. Entries that are still referenced by a
-                # track are never removed, and a single file that does not fit is
-                # refused instead of emptying the cache.
-                evict(new_size, replaced)
-                used = sum(p.stat().st_size for p in folder.glob("*.opus") if p != target)
-                if used + new_size > limit_bytes:
-                    raise ValueError("本服务器音频库空间不足，请联系管理员。")
-            os.replace(temp, target)
+            publish(temp, target, root=root, limit_bytes=limit_bytes, before_publish=before_publish)
         return target
     except (OSError, OggError) as exc:
         raise ValueError("无法读写音频，请检查文件及缓存目录。") from exc

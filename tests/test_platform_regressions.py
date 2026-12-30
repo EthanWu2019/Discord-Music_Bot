@@ -22,8 +22,15 @@ from musicbot.config import Settings
 from musicbot.ingest import Ingest
 from musicbot.library import Library
 from musicbot.player import PlayerManager
-from musicbot.providers import PlatformAudio, ProviderRegistry, parse_reference, remote
-from musicbot.providers.base import RemoteAudioTemporary
+from musicbot.providers import (
+    PlatformAudio,
+    ProviderRegistry,
+    parse_reference,
+    preview,
+    remote,
+    spotify,
+)
+from musicbot.providers.base import RemoteAudioError, RemoteAudioTemporary
 from musicbot.providers.remote import RemoteAudio
 from musicbot.providers.spotify import SpotifyProvider
 from musicbot.providers.youtube import YouTubeProvider
@@ -182,28 +189,88 @@ async def test_a_temporary_failure_in_one_guild_does_not_silence_another(library
     assert track_b.stream.guild_id == OTHER
 
 
-async def test_a_temporary_failure_is_not_remembered(library):
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (503, b""),
+        (200, b""),
+        (200, b"<html>unrelated error</html>"),
+        (200, b"<html>" + b"a" * 22),
+        (200, b"<html>" + b"a" * preview.MAX_PAGE_BYTES + b"</html>"),
+    ],
+)
+async def test_a_temporary_failure_is_not_remembered(library, status, body):
     """A platform that cannot answer now leaves the track available."""
     service = build(library, fetch=True)
 
     @asynccontextmanager
     async def response(*args, **kwargs):
-        yield SimpleNamespace(status=503, content=SimpleNamespace(iter_chunked=chunks))
+        yield SimpleNamespace(status=status, content=SimpleNamespace(iter_chunked=chunks))
 
     async def chunks(size):
-        yield b""
+        yield body
 
     service.http = SimpleNamespace(get=response)
     track = await service.reference(GUILD, ONE)
     assert track.stream is not None
-    with pytest.raises(ValueError):
+    with pytest.raises(RemoteAudioTemporary):
         await service.prepare_stream(GUILD, track.stream)
     # The track must still be offered, because the platform may answer later.
     again = await service.reference(GUILD, ONE)
     assert again.stream is not None
 
 
-async def test_a_retry_hint_reaches_the_discord_notification(library):
+async def test_skip_at_end_of_input_does_not_poison_later_retries(library):
+    cancelled = asyncio.Event()
+
+    async def chunks(size):
+        yield b"<html>" + b"a" * 22 + b"</html>"
+        cancelled.set()
+
+    @asynccontextmanager
+    async def response(*args, **kwargs):
+        yield SimpleNamespace(status=200, content=SimpleNamespace(iter_chunked=chunks))
+
+    service = build(library)
+    service.http = SimpleNamespace(get=response)
+    track = await service.reference(GUILD, ONE)
+    with pytest.raises(RemoteAudioTemporary, match="取消"):
+        await service.prepare_stream(GUILD, track.stream, cancelled=cancelled.is_set)
+    assert (await service.reference(GUILD, ONE)).playable
+
+
+async def test_confirmed_absence_is_scoped_to_one_guild_and_expires(library, monkeypatch):
+    clock = SimpleNamespace(monotonic=Mock(return_value=1))
+    monkeypatch.setattr(spotify, "time", clock)
+    service = build(library)
+    service.providers.get("spotify").fetch_audio = AsyncMock(return_value=None)
+    track = await service.reference(GUILD, ONE)
+    with pytest.raises(ValueError, match="公开音频"):
+        await service.prepare_stream(GUILD, track.stream)
+    assert not (await service.reference(GUILD, ONE)).playable
+    assert (await service.reference(OTHER, ONE)).playable
+    clock.monotonic.return_value += 3601
+    assert (await service.reference(GUILD, ONE)).playable
+
+
+@pytest.mark.parametrize(
+    ("retry", "unknown"),
+    [
+        (
+            RemoteAudioTemporary("平台暂时无法提供该音频，请稍后重试。"),
+            RuntimeError("https://secret.example/x"),
+        ),
+        (
+            RemoteAudioError("平台暂时无法提供该音频，请稍后重试。"),
+            RemoteAudioError("LOCAL_DIAGNOSTIC_ONLY"),
+        ),
+        (
+            RemoteAudioTemporary("获取平台音频超时，请稍后重试。"),
+            RemoteAudioError("已取消但含有内部信息"),
+        ),
+    ],
+)
+async def test_a_retry_hint_reaches_the_discord_notification(library, retry, unknown):
     """A safe retry hint is shown, an unknown error falls back to a generic line."""
     service = build(library, fetch=True)
     track = await service.reference(GUILD, ONE)
@@ -212,11 +279,7 @@ async def test_a_retry_hint_reaches_the_discord_notification(library):
     voice.is_connected.return_value = True
     channel.connect = AsyncMock(return_value=voice)
     received: asyncio.Queue = asyncio.Queue()
-    manager = PlayerManager(
-        prepare_stream=AsyncMock(
-            side_effect=RemoteAudioTemporary("平台暂时无法提供该音频，请稍后重试。")
-        )
-    )
+    manager = PlayerManager(prepare_stream=AsyncMock(side_effect=retry))
     try:
         await manager.enqueue(channel, [track], received.put)
         message = await asyncio.wait_for(received.get(), timeout=2)
@@ -230,34 +293,45 @@ async def test_a_retry_hint_reaches_the_discord_notification(library):
     voice2.is_connected.return_value = True
     channel2.connect = AsyncMock(return_value=voice2)
     received2: asyncio.Queue = asyncio.Queue()
-    manager2 = PlayerManager(
-        prepare_stream=AsyncMock(side_effect=RuntimeError("https://secret.example/x"))
-    )
+    manager2 = PlayerManager(prepare_stream=AsyncMock(side_effect=unknown))
     try:
         await manager2.enqueue(channel2, [track], received2.put)
         message2 = await asyncio.wait_for(received2.get(), timeout=2)
         assert "secret.example" not in message2
+        assert str(unknown) not in message2
         assert "播放失败" in message2
     finally:
         await manager2.close()
 
 
 async def test_a_cancelled_request_is_reported_quietly(library):
-    """A cancelled request does not deserve a message."""
+    """A cancellation advances to the next track without sending a failure notice."""
     service = build(library, fetch=True)
-    track = await service.reference(GUILD, ONE)
+    tracks = [await service.reference(GUILD, url) for url in (ONE, TWO)]
     channel = SimpleNamespace(id=33, guild=SimpleNamespace(id=GUILD))
     voice = Mock(channel=channel, disconnect=AsyncMock())
     voice.is_connected.return_value = True
     channel.connect = AsyncMock(return_value=voice)
-    received: asyncio.Queue = asyncio.Queue()
-    manager = PlayerManager(prepare_stream=AsyncMock(side_effect=RemoteAudioTemporary("已取消。")))
+    notify = AsyncMock()
+    attempted = []
+    finished = asyncio.Event()
+
+    async def cancel(guild, stream, **kwargs):
+        attempted.append(stream)
+        if len(attempted) == 1:
+            raise RemoteAudioTemporary("已取消。")
+        finished.set()
+        raise ValueError("已取消。")
+
+    manager = PlayerManager(prepare_stream=cancel)
     try:
-        await manager.enqueue(channel, [track], received.put)
-        message = await asyncio.wait_for(received.get(), timeout=2)
-        assert "已取消" not in message
+        await manager.enqueue(channel, tracks, notify)
+        await asyncio.wait_for(finished.wait(), timeout=2)
+        assert attempted == [track.stream for track in tracks]
+        assert manager.snapshot(GUILD) == []
     finally:
-        await manager.close()
+        await manager.close()  # Drain any scheduled notifications before checking silence.
+    notify.assert_not_called()
 
 
 async def test_a_request_that_times_out_while_waiting_never_starts_work(tmp_path, monkeypatch):

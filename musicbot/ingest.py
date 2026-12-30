@@ -10,6 +10,7 @@ import re
 import shutil
 import struct
 import tempfile
+import threading
 import wave
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -21,8 +22,14 @@ import discord
 from .audio import MAX_INPUT_BYTES, transcode
 from .config import Settings
 from .library import Library, Track, normalize_url
-from .providers import DEFAULT_PROVIDERS, LibraryFile, PlatformAudio, ProviderRegistry
-from .providers.cache import prune, sweep_stale
+from .providers import (
+    DEFAULT_PROVIDERS,
+    LibraryFile,
+    PlatformAudio,
+    ProviderRegistry,
+    RemoteAudioTemporary,
+)
+from .providers.cache import sweep_stale
 from .providers.catalog import open_asset
 from .resolution import AudioResolver
 
@@ -197,81 +204,87 @@ class Ingest:
         reference = stream.reference
         provider = self.providers.get(reference.key)
         root = self.settings.root
-        async with self._lock(guild), self.fetches:
+        # Each job has private storage. Do not serialize remote waits with the
+        # guild's next song or uploads. The cache lock protects publication.
+        async with self.fetches:
             if cancelled is not None and cancelled():
-                raise ValueError("已取消。")
+                raise RemoteAudioTemporary("已取消。")
             # The temporary directory is owned by this call. A worker that outlives a
             # timeout moves its own copy aside and removes it once it stops, so the
             # directory is only removed here when the work really finished.
             folder = Path(tempfile.mkdtemp(dir=root, prefix="fetch-"))
             try:
-                destination = folder
                 try:
                     async with asyncio.timeout(FETCH_SECONDS):
                         fetched = await provider.fetch_audio(
-                            reference, destination, cancelled=cancelled, client=self.http
+                            reference, folder, cancelled=cancelled, client=self.http
                         )
                 except TimeoutError:
-                    raise ValueError("获取平台音频超时，请稍后重试。") from None
-                except asyncio.CancelledError:
-                    raise
+                    raise RemoteAudioTemporary("获取平台音频超时，请稍后重试。") from None
+                # A skip can happen during the final read, even if the provider
+                # never gets another chunk at which to observe cancellation.
+                if cancelled is not None and cancelled():
+                    raise RemoteAudioTemporary("已取消。")
                 if fetched is None:
                     # The platform answered that it has no public audio for this
                     # track. Only that answer is remembered, and only for this guild.
                     provider.remember_for(reference, False, guild)
                     raise ValueError("该平台没有提供可播放的公开音频。")
-                provider.remember_for(reference, True, guild)
                 # The provider must answer for the reference it was asked about and
                 # must stay inside the directory it was given.
                 if fetched.reference != reference:
                     raise ValueError("平台返回的音频与请求不匹配。")
-                source = fetched.path
-                try:
-                    resolved = source.resolve()
-                    inside = resolved.parent == destination.resolve()
-                except OSError:
-                    raise ValueError("无法读取下载的音频。") from None
-                if not inside:
-                    raise ValueError("平台返回的音频不在本次下载目录内。")
-                try:
-                    size = source.stat().st_size
-                except OSError:
-                    raise ValueError("无法读取下载的音频。") from None
-                if not 0 < size <= MAX_INPUT_BYTES:
-                    raise ValueError("下载的音频为空或超过大小限制。")
-                # A request that is no longer wanted must not publish anything.
-                if cancelled is not None and cancelled():
-                    raise ValueError("已取消。")
-                # The transcoder reads a verified descriptor of a local regular file.
-                # The request is checked again right before the cache entry is put in
-                # place, so a superseded request never adds one.
-                # Making room happens inside the publish lock and only when the cache
-                # would not fit otherwise. Platform entries can always be downloaded
-                # again, so only this cache is touched.
-                platform_folder = root / "platform" / str(guild)
-                limit_bytes = self.settings.platform_storage_mb * 1024**2
-
-                def evict(new_size: int, replaced: int) -> None:
-                    prune(platform_folder, limit_bytes, needed_bytes=new_size, root=root)
-
-                path = await asyncio.to_thread(
-                    transcode,
-                    source,
-                    root,
-                    guild,
-                    max_seconds=self.settings.max_seconds,
-                    max_storage_mb=self.settings.platform_storage_mb,
-                    before_publish=(None if cancelled is None else (lambda: not cancelled())),
-                    cache="platform",
-                    evict=evict,
-                )
-                if cancelled is not None and cancelled():
-                    # The audio was cached but is no longer wanted. Keep the cache entry
-                    # so a later request can reuse it, and report the cancellation.
-                    raise ValueError("已取消。")
+                path = await self._encode_platform(guild, folder, fetched.path, cancelled)
+                provider.remember_for(reference, True, guild)
+                return path
             finally:
                 shutil.rmtree(folder, ignore_errors=True)
-            return path
+
+    async def _encode_platform(self, guild: int, folder: Path, source: Path, cancelled) -> Path:
+        """Keep the private input and slot until the encoder has really exited."""
+        stopped = threading.Event()
+
+        def current() -> bool:
+            return not stopped.is_set() and (cancelled is None or not cancelled())
+
+        def encode() -> Path:
+            # Validate the file and its ownership off the event loop.
+            if not current():
+                raise RemoteAudioTemporary("已取消。")
+            try:
+                if source.resolve().parent != folder.resolve():
+                    raise ValueError("平台返回的音频不在本次下载目录内。")
+                if not 0 < source.stat().st_size <= MAX_INPUT_BYTES:
+                    raise ValueError("下载的音频为空或超过大小限制。")
+            except OSError:
+                raise ValueError("无法读取下载的音频。") from None
+            return transcode(
+                source,
+                self.settings.root,
+                guild,
+                max_seconds=self.settings.max_seconds,
+                max_storage_mb=self.settings.platform_storage_mb,
+                before_publish=current,
+                cache="platform",
+            )
+
+        encoding = asyncio.create_task(asyncio.to_thread(encode))
+        try:
+            path = await asyncio.shield(encoding)
+        except asyncio.CancelledError:
+            # FFmpeg cannot be cancelled by cancelling an asyncio task. Keep
+            # the input alive even if shutdown sends another cancellation.
+            stopped.set()
+            drained = asyncio.gather(encoding, return_exceptions=True)
+            while not drained.done():
+                try:
+                    await asyncio.shield(drained)
+                except asyncio.CancelledError:
+                    continue
+            raise
+        if not current():
+            raise RemoteAudioTemporary("已取消。")
+        return path
 
     async def upload(
         self, guild: int, audio: discord.Attachment, title: str | None, link: str | None
