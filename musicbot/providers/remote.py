@@ -56,6 +56,8 @@ class RemoteAudio:
     reference: Reference
     path: Path
     title: str
+    artist: str = ""
+    thumbnail: str | None = None
 
 
 def javascript_runtime() -> dict[str, dict[str, Any]]:
@@ -221,7 +223,17 @@ def _extract(
     title = info.get("title")
     if not isinstance(title, str) or not title.strip():
         title = reference.title
-    return RemoteAudio(reference, path, " ".join(title.split())[:160])
+    # Reuse display fields already present in the result. Never pass the
+    # response itself, signed media URLs or request headers to the card.
+    artist = info.get("uploader") or info.get("artist") or info.get("channel")
+    thumbnail = info.get("thumbnail")
+    return RemoteAudio(
+        reference,
+        path,
+        " ".join(title.split())[:160],
+        artist[:160] if isinstance(artist, str) else "",
+        thumbnail if isinstance(thumbnail, str) and len(thumbnail) <= 1024 else None,
+    )
 
 
 async def download(

@@ -33,6 +33,7 @@ from .providers import (
 from .providers.cache import sweep_stale
 from .providers.catalog import open_asset
 from .providers.registry import looks_like_link
+from .providers.remote import RemoteAudio
 from .resolution import AudioResolver
 from .spotify_search import SearchUnavailable, SpotifySearch
 
@@ -254,6 +255,8 @@ class Ingest:
                 if fetched.reference != reference:
                     raise ValueError("平台返回的音频与请求不匹配。")
                 path = await self._encode_platform(guild, folder, fetched.path, cancelled)
+                if isinstance(fetched, RemoteAudio):
+                    self.display.supplement(guild, fetched)
                 provider.remember_for(reference, True, guild)
                 return path
             finally:

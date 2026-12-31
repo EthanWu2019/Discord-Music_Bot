@@ -57,7 +57,7 @@ async def ui(monkeypatch):
         return destinations[key]
 
     players = NS(playback=states.get, control=AsyncMock(), snapshot=Mock())
-    display = NS(get=AsyncMock(return_value=Details()))
+    display = NS(get=AsyncMock(return_value=Details()), cached=Mock(return_value=None))
     bot = NS(
         user=NS(id=999),
         players=players,
@@ -265,3 +265,21 @@ async def test_rejected_emoji_falls_back_to_working_controls_without_resending_f
     await wait(lambda: ch.msg.edit.await_count)
     assert "np_pause" not in as_text(ch.msg.edit.await_args)
     assert ch.send.await_count == 2
+
+
+async def test_loading_card_can_gain_creator_and_cover_when_playback_starts(ui):
+    panel, states, ch, _ = ui
+    url = "https://www.bilibili.com/video/BV1234567890"
+    artwork = "https://i1.hdslb.com/bfs/archive/example.jpg"
+    states[1] = replace(states[1], phase="preparing", track=replace(states[1].track, url=url))
+    panel.changed(1)
+    await wait(lambda: ch.send.await_count)
+    assert "正在准备" in as_text(ch.send.await_args)
+    panel.bot.ingest.display.cached.return_value = Details("Song", "Artist", artwork)
+    states[1] = replace(states[1], phase="playing")
+    panel.changed(1)
+    await wait(lambda: ch.msg.edit.await_count)
+    assert "Artist" in as_text(ch.msg.edit.await_args)
+    assert artwork in as_text(ch.msg.edit.await_args)
+    assert ch.send.await_count == 1
+    panel.bot.ingest.display.get.assert_awaited_once()

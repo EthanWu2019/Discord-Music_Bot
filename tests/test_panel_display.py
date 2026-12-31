@@ -222,3 +222,38 @@ async def test_real_discord_viewstore_delivers_nested_buttons_once_even_after_ed
                 await asyncio.sleep(0)
                 bot.panels.click.assert_awaited_once_with(interaction, child.token, child.action)
                 bot.panels.click.reset_mock()
+
+
+async def test_412_can_use_existing_display_fields_without_retrieving_any_more_content(tmp_path):
+    from musicbot.providers.remote import RemoteAudio
+
+    response = Response({})
+    response.status = 412
+    http = NS(get=Mock(return_value=response))
+    cache = DisplayCache(http, DEFAULT_PROVIDERS, True)
+    assert await cache.get(1, URL) == Details()
+    ref = DEFAULT_PROVIDERS.parse(URL)
+    cache.supplement(1, RemoteAudio(ref, tmp_path / "unused", "Song", "UP", PIC + "?private=no"))
+    assert await cache.get(1, URL) == Details("Song", "UP", PIC)
+    assert cache.cached(2, URL) is None
+    assert http.get.call_count == 1
+    disabled = DisplayCache(http, DEFAULT_PROVIDERS, False)
+    disabled.supplement(1, RemoteAudio(ref, tmp_path / "unused", "Song", "UP", PIC))
+    assert not disabled._items
+
+
+async def test_late_empty_lookup_preserves_album_art_and_rejects_bad_hosts(tmp_path, monkeypatch):
+    from musicbot import metadata
+    from musicbot.providers.remote import RemoteAudio
+
+    ref = DEFAULT_PROVIDERS.parse(URL)
+    cache = DisplayCache(None, DEFAULT_PROVIDERS, True)
+
+    async def late(*a, **kw):
+        cache.supplement(1, RemoteAudio(ref, tmp_path / "unused", "Song", "UP", PIC))
+        return Details()
+
+    monkeypatch.setattr(metadata, "fetch_details", late)
+    assert (await cache.get(1, URL)) == Details("Song", "UP", PIC)
+    cache.supplement(2, RemoteAudio(ref, tmp_path / "unused", "Song", "UP", "https://localhost/p.jpg"))
+    assert cache.cached(2, URL) == Details("Song", "UP")

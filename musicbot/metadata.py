@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from .providers import DEFAULT_PROVIDERS, ProviderRegistry
+from .providers.remote import RemoteAudio
 
 log = logging.getLogger(__name__)
 
@@ -122,12 +123,41 @@ class DisplayCache:
         if len(self._items) > 512:
             self._items.popitem(last=False)
 
-    async def get(self, guild: int, url: str | None) -> Details:
+    def cached(self, guild: int, url: str | None) -> Details | None:
         if not url or not self.enabled:
-            return Details()
+            return None
         hit = self._items.get((guild, url))
         if hit and hit[0] > time.monotonic():
             return hit[1]
+        return None
+
+    def supplement(self, guild: int, result: RemoteAudio) -> None:
+        """Fill in missing display fields after the matching result has been validated."""
+        if not self.enabled:
+            return
+        ref = result.reference
+        previous = self.cached(guild, ref.url) or Details()
+        title = _text(result.title)
+        info = Details(
+            previous.title or (title if title != ref.title else ""),
+            previous.artist or _text(result.artist),
+            previous.cover or cover_url(ref.key, result.thumbnail),
+        )
+        if info != previous:
+            self.store(guild, ref.url, info)
+
+    async def get(self, guild: int, url: str | None) -> Details:
+        if not url or not self.enabled:
+            return Details()
+        hit = self.cached(guild, url)
+        if hit is not None:
+            return hit
         info = await fetch_details(self.http, url, providers=self.providers)
+        # Preparation can finish before a slow or rejected public title lookup.
+        other = self.cached(guild, url)
+        if other:
+            info = Details(
+                info.title or other.title, info.artist or other.artist, info.cover or other.cover
+            )
         self.store(guild, url, info)
         return info

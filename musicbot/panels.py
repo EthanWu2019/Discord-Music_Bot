@@ -150,6 +150,9 @@ class Panels:
                 info = Details()
                 if lookup is not None and lookup.done() and not lookup.cancelled():
                     info = lookup.result()
+                if state.track.url:
+                    # Preparation may have supplied artwork after the initial lookup.
+                    info = self.bot.ingest.display.cached(guild, state.track.url) or info
                 if writer.plain:
                     info = replace(info, cover=None)
                 if writer.last != state or writer.info != info or writer.reason == "refresh":
