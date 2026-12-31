@@ -11,6 +11,7 @@ import discord
 from discord import app_commands as ac
 
 from .library import Track
+from .player import Origin
 from .providers.registry import looks_like_link
 from .spotify_search import SearchUnavailable
 
@@ -147,7 +148,7 @@ class MusicButton(discord.ui.Button):
             tracks = self.bot.players.snapshot(interaction.guild_id)
             await reply(interaction, page_of([describe(t) for t in tracks], 1, "当前队列"))
         else:
-            await do_control(self.bot, interaction, self.action)
+            await reply(interaction, "这是旧版播放卡片，请用 /now 打开当前歌曲。")
 
 
 class Controls(discord.ui.View):
@@ -204,7 +205,8 @@ async def enqueue(bot: MusicClient, i: Interaction, tracks: list[Track]) -> str:
         else:
             await text.send(message)
 
-    size = await bot.players.enqueue(channel, playable, notify)
+    origin = Origin(target, getattr(i.user, "display_name", None) or "频道成员")
+    size = await bot.players.enqueue(channel, playable, notify, origin=origin)
     skipped = len(tracks) - len(playable)
     result = f"已加入 {len(playable)} 首，当前队列共 {size} 首。"
     if skipped:
@@ -384,8 +386,14 @@ def install(bot: MusicClient) -> None:
             i, page_of([describe(t) for t in bot.players.snapshot(i.guild_id)], page, "当前队列")
         )
 
-    @tree.command(name="now", description="查看当前歌曲与原始链接")
+    @tree.command(name="now", description="打开当前歌曲的播放卡片，查看进度或控制播放")
     async def now(i: Interaction):
+        state = bot.players.playback(i.guild_id)
+        if state:
+            await i.edit_original_response(
+                view=bot.panels.view(i.guild_id, state), allowed_mentions=discord.AllowedMentions.none()
+            )
+            return
         t = bot.players.current(i.guild_id)
         if not t:
             return await reply(i, "暂无正在播放的歌曲。")
@@ -417,6 +425,7 @@ def install(bot: MusicClient) -> None:
             "上传时第一格填歌名或选「上传本地音频」，再在 audio 附上文件。用 /library 查编号。\n"
             "B站、Spotify、YouTube、SoundCloud 的链接可混合收藏。匹配到曲库音频即可点歌，待绑定的歌曲可用 /upload 或 /bind 补齐。\n"
             "用 /playlist create 建歌单，/playlist add 加歌，/playlist play 播放，/playlist show 查看。\n"
+            "用 /now 打开卡片，切换单曲或队列循环。移除只影响本次队列，保留曲库和歌单。\n"
             "用 /queue 查看队列，/pause 暂停，/resume 继续，/skip 切歌，/shuffle 打乱，/stop 停播，/leave 退出。\n"
             f"各服务器独立。停播或暂停满 {bot.settings.idle_seconds} 秒后自动退出。",
         )

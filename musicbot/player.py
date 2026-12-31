@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 import random
+import secrets
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field, replace
@@ -23,6 +24,31 @@ from .voice import MusicVoiceClient, counters, ready_mark, voice_block, wait_rea
 
 log = logging.getLogger(__name__)
 Notify = Callable[[str], Awaitable[None]]
+LOOPS = ("off", "one", "all")
+LOOP_LABELS = {"off": "关闭", "one": "单曲", "all": "队列"}
+
+
+@dataclass(frozen=True, slots=True)
+class Origin:
+    """Only display data survives queuing, never the Discord interaction or its token."""
+
+    channel_id: int
+    requester: str
+
+
+@dataclass(frozen=True, slots=True)
+class Playback:
+    """One event-loop snapshot, safe to use while Discord writes are pending."""
+
+    token: str
+    track: Track
+    origin: Origin
+    phase: str
+    repeat: str
+    waiting: int
+    has_previous: bool
+    elapsed_ms: int
+    duration_ms: int | None
 
 
 def _clock_ms() -> int:
@@ -51,6 +77,14 @@ class _Request:
     joining: int
     queued: int
     retried: bool = False
+    origin: Origin | None = None
+    # Two intentional entries of the same track are distinct. History and
+    # queue loops keep this identity, but never reuse the playback token.
+    entry: object = field(default_factory=object)
+
+    def replay(self) -> _Request:
+        now = _clock_ms()
+        return replace(self, submitted=now, joining=now, queued=now, retried=False)
 
 
 @dataclass(slots=True)
@@ -63,6 +97,11 @@ class _Session:
     idle: asyncio.Task[None] | None = None
     loading: asyncio.Lock = field(default_factory=asyncio.Lock)
     settling: bool = True
+    token: str = ""
+    source: BufferedOpusSource | None = None
+    paused: bool = False
+    repeat: str = "off"
+    history: deque[_Request] = field(default_factory=lambda: deque(maxlen=50))
 
 
 class PlayerManager:
@@ -75,6 +114,7 @@ class PlayerManager:
         reconnect_seconds: float = 20,
         prepare_asset: Callable[[int, LibraryFile], Awaitable[Path]] | None = None,
         prepare_stream: Callable[..., Awaitable[Path]] | None = None,
+        on_change: Callable[[int, str], None] | None = None,
     ):
         if not all(math.isfinite(v) and v > 0 for v in (idle_seconds, max_queue, reconnect_seconds)):
             raise ValueError("队列长度和超时时间必须为正数。")
@@ -86,6 +126,7 @@ class PlayerManager:
         self.reconnect_seconds = reconnect_seconds
         self.prepare_asset = prepare_asset
         self.prepare_stream = prepare_stream
+        self.on_change = on_change
         self._sessions: dict[int, _Session] = {}
         # A long voice handshake must not block commands in another guild.
         self._locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
@@ -105,6 +146,31 @@ class PlayerManager:
         session = self._sessions.get(guild_id)
         return session.now.track if session and session.now else None
 
+    def playback(self, guild_id: int) -> Playback | None:
+        s = self._sessions.get(guild_id)
+        if not s or not s.now or not s.now.origin:
+            return None
+        return Playback(
+            token=s.token,
+            track=s.now.track,
+            origin=s.now.origin,
+            phase="preparing" if s.source is None else "paused" if s.paused else "playing",
+            repeat=s.repeat,
+            waiting=len(s.pending),
+            has_previous=bool(s.history),
+            elapsed_ms=getattr(s.source, "elapsed_ms", 0),
+            duration_ms=getattr(s.source, "duration_ms", None),
+        )
+
+    def _changed(self, session: _Session, reason: str = "update") -> None:
+        # The observer only wakes a separate, per-guild writer. Never await
+        # metadata or message edits in the player or while owning a voice lock.
+        if self.on_change is not None:
+            try:
+                self.on_change(session.guild_id, reason)
+            except Exception as exc:
+                log.warning("Player display unavailable (%s)", type(exc).__name__)
+
     def snapshot(self, guild_id: int) -> list[Track]:
         session = self._sessions.get(guild_id)
         if not session:
@@ -112,7 +178,14 @@ class PlayerManager:
         head = [session.now.track] if session.now else []
         return head + [item.track for item in session.pending]
 
-    async def enqueue(self, channel: discord.VoiceChannel, tracks: list[Track], notify: Notify) -> int:
+    async def enqueue(
+        self,
+        channel: discord.VoiceChannel,
+        tracks: list[Track],
+        notify: Notify,
+        *,
+        origin: Origin | None = None,
+    ) -> int:
         submitted = _clock_ms()
         guild_id = channel.guild.id
         if not tracks or any(not track.playable for track in tracks):
@@ -174,10 +247,14 @@ class PlayerManager:
                 joining = queued
             # Only the first item in a batch pays for joining or moving.
             for track in tracks:
-                session.pending.append(_Request(track, notify, submitted, joining, queued))
+                session.pending.append(
+                    _Request(track, notify, submitted, joining, queued, origin=origin)
+                )
                 submitted = joining = queued
             if not session.now:
                 self._advance(session)
+            else:
+                self._changed(session)
             return len(session.pending) + 1
 
     @staticmethod
@@ -187,14 +264,20 @@ class PlayerManager:
         if task is not None and task is not asyncio.current_task():
             task.cancel()
 
-    def _advance(self, session: _Session) -> None:
+    def _advance(self, session: _Session, reason: str = "finished") -> None:
         self._cancel_idle(session)
         self._cancel_preparation(session)
+        session.source = None
+        session.paused = False
         session.now = session.pending.popleft() if session.pending else None
         if session.now:
+            session.token = secrets.token_hex(8)
             self._spawn(self._start(session, session.now))
         else:
+            session.history.clear()
+            session.repeat = "off"
             session.idle = self._spawn(self._expire(session))
+        self._changed(session, reason)
 
     async def _start(self, session: _Session, item: _Request) -> None:
         if session.now is not item:
@@ -282,6 +365,7 @@ class PlayerManager:
 
                 session.voice.play(source, after=after)
                 handed_off = True  # discord.py now owns cleanup, even on stop()
+                session.source = source
                 # This ends at the local handoff, before network delivery or playout.
                 handed = _clock_ms()
                 log.info(
@@ -298,8 +382,13 @@ class PlayerManager:
                     handed - item.submitted,
                     item.retried,
                 )
-                title = discord.utils.escape_markdown(discord.utils.escape_mentions(item.track.title))
-                self._spawn(self._notify(item, f"正在播放 **{title}**"))
+                if item.origin and self.on_change:
+                    self._changed(session)
+                else:
+                    title = discord.utils.escape_markdown(
+                        discord.utils.escape_mentions(item.track.title)
+                    )
+                    self._spawn(self._notify(item, f"正在播放 **{title}**"))
             except Exception as exc:  # noqa: BLE001 - a bad source must not stall the queue
                 self._finished(session, item, exc)
             finally:
@@ -350,6 +439,39 @@ class PlayerManager:
         elif error or not session.voice.is_connected():
             log.warning("Playback failed (%s)", type(error).__name__ if error else "disconnected")
             self._spawn(self._notify(item, f"歌曲 #{item.track.id} {reason}"))
+            self._advance(session, "failed")
+            return
+        elif item.track.id != 0:
+            self._remember(session, item, natural=True)
+        self._advance(session)
+
+    @staticmethod
+    def _remember(session: _Session, item: _Request, *, natural: bool) -> None:
+        """Only replay healthy, started tracks. Skip always bypasses repeat-one."""
+        if session.source is None or item.track.id == 0:
+            return
+        if natural and session.repeat == "one":
+            session.pending.appendleft(item.replay())
+            return
+        if session.pending:
+            session.history.append(item)
+        if session.repeat == "all" and (session.pending or natural):
+            session.pending.append(item.replay())
+
+    def _previous(self, session: _Session, item: _Request) -> None:
+        if not session.history:
+            raise ValueError("还没有上一首。")
+        previous = session.history[-1]
+        # A queue loop may have already rotated this exact entry to the tail.
+        rotated = next((x for x in session.pending if x.entry is previous.entry), None)
+        if rotated is not None:
+            session.pending.remove(rotated)
+        elif len(session.pending) + 2 > self.max_queue:
+            raise ValueError("队列已满，请先腾出一个位置再播放上一首。")
+        session.history.pop()
+        session.pending.appendleft(item.replay())
+        session.pending.appendleft(previous.replay())
+        session.voice.stop()
         self._advance(session)
 
     @staticmethod
@@ -360,10 +482,14 @@ class PlayerManager:
         except Exception as exc:  # noqa: BLE001 - callers supply arbitrary notification callbacks
             log.info("Playback notification failed: %s", type(exc).__name__)
 
-    async def control(self, channel: discord.VoiceChannel, action: str) -> str:
+    async def control(
+        self, channel: discord.VoiceChannel, action: str, *, expected: str | None = None
+    ) -> str:
         guild_id = channel.guild.id
         async with self._lock(guild_id):
             session = self._sessions.get(guild_id)
+            if expected is not None and (not session or not session.now or session.token != expected):
+                raise ValueError("歌曲已切换或结束，请使用最新的播放卡片。")
             if not session:
                 raise ValueError("机器人当前不在语音频道。")
             voice = session.voice
@@ -374,6 +500,7 @@ class PlayerManager:
                 return "已清空队列并退出语音频道。"
             if action == "clear":
                 session.pending.clear()
+                self._changed(session)
                 return "已清空等待队列，当前歌曲不受影响。"
             if action == "shuffle":
                 pending = list(session.pending)
@@ -382,24 +509,48 @@ class PlayerManager:
                 return f"已打乱等待队列中的 {len(pending)} 首歌曲。"
             if not session.now:
                 raise ValueError("当前没有正在播放的歌曲。")
+            if action == "loop":
+                if not session.now.track.id:
+                    raise ValueError("试音不能循环播放。")
+                session.repeat = LOOPS[(LOOPS.index(session.repeat) + 1) % len(LOOPS)]
+                self._changed(session)
+                return f"循环已设为「{LOOP_LABELS[session.repeat]}」。"
+            if action == "previous":
+                self._previous(session, session.now)
+                return "已切回上一首。"
             if action == "pause":
                 if not voice.is_playing():
                     raise ValueError("歌曲仍在缓冲或已暂停。")
                 voice.pause()
+                session.paused = True
                 session.idle = self._spawn(self._expire(session))
+                self._changed(session)
                 return "已暂停播放。"
             if action == "resume":
                 if not voice.is_paused():
                     raise ValueError("当前没有暂停的歌曲。")
                 voice.resume()
+                session.paused = False
                 self._cancel_idle(session)
+                self._changed(session)
                 return "已继续播放。"
-            if action in ("skip", "stop"):
+            if action in ("skip", "stop", "remove"):
                 if action == "stop":
                     session.pending.clear()
+                elif action == "skip":
+                    self._remember(session, session.now, natural=False)
+                else:
+                    session.history = deque(
+                        (x for x in session.history if x.entry is not session.now.entry),
+                        maxlen=session.history.maxlen,
+                    )
                 voice.stop()
-                self._advance(session)
-                return "已跳过当前歌曲。" if action == "skip" else "已停止播放并清空队列。"
+                self._advance(session, action)
+                return {
+                    "skip": "已跳过当前歌曲。",
+                    "remove": "已从队列移除当前歌曲，曲库和歌单保留。",
+                    "stop": "已停止播放并清空队列。",
+                }[action]
             raise ValueError("未知的播放操作。")
 
     @staticmethod
@@ -419,7 +570,10 @@ class PlayerManager:
         self._cancel_idle(session)
         self._cancel_preparation(session)
         session.pending.clear()
+        session.history.clear()
         session.now = None
+        session.source = None
+        self._changed(session, "leave")
         session.voice.stop()
         if not external:
             try:

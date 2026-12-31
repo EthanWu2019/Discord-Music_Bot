@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import re
@@ -23,6 +22,7 @@ import discord
 from .audio import MAX_INPUT_BYTES, transcode
 from .config import Settings
 from .library import Library, Track, normalize_url
+from .metadata import Details, DisplayCache, fetch_details
 from .providers import (
     DEFAULT_PROVIDERS,
     LibraryFile,
@@ -48,37 +48,7 @@ STALE_SECONDS = 3600
 async def metadata_title(
     http: aiohttp.ClientSession, url: str, *, providers: ProviderRegistry = DEFAULT_PROVIDERS
 ) -> str | None:
-    """Fetch at most 64 KiB of public JSON. Never follow redirects or load embeds."""
-    try:
-        ref = providers.parse(url)
-        spec = providers.get(ref.key).title_request(ref)
-        if spec is None:
-            return None
-        async with (
-            asyncio.timeout(3.5),
-            http.get(
-                spec.endpoint,
-                params=spec.params,
-                allow_redirects=False,
-                headers={"Accept": "application/json"},
-            ) as response,
-        ):
-            if response.status != 200 or response.content_type != "application/json":
-                return None
-            body = bytearray()
-            async for chunk in response.content.iter_chunked(8192):
-                body.extend(chunk)
-                if len(body) > 65536:
-                    return None
-            title = json.loads(body)
-            for field in spec.fields:
-                title = title[field]
-            if isinstance(title, str):
-                return " ".join(title.replace("\x00", "").split())[:160] or None
-    except Exception as exc:
-        # Optional metadata must never prevent a library match, even for custom providers.
-        log.debug("Title lookup failed (%s)", type(exc).__name__)
-    return None
+    return (await fetch_details(http, url, providers=providers)).title or None
 
 
 async def fetch_attachment(http: aiohttp.ClientSession, audio: discord.Attachment, dest: Path) -> None:
@@ -146,6 +116,7 @@ class Ingest:
         self.lib = library
         self.http = http
         self.spotify = SpotifySearch(settings, http)
+        self.display = DisplayCache(http, self.providers, settings.metadata)
         self.workers = asyncio.Semaphore(2)
         # Platform downloads are slower and heavier than a local file open.
         self.fetches = asyncio.Semaphore(FETCH_SLOTS)
@@ -187,6 +158,11 @@ class Ingest:
             raise SearchUnavailable("没有找到这首歌，请补充歌手名或直接粘贴单曲链接。")
 
         track = self.lib.resolve(guild, hit.url)
+        if hit.cover:
+            name, _, artist = hit.title.rpartition(" — ")
+            self.display.store(
+                guild, hit.url, Details(name or hit.title, artist if name else "", hit.cover)
+            )
         if not track.path and track.title == self.providers.parse(hit.url).title:
             track = self.lib.set_reference_title(guild, track.id, hit.title)
         (resolved,) = await self.playable(guild, [track])
@@ -200,7 +176,7 @@ class Ingest:
             except ValueError:
                 fallback = None
             if track.title == fallback:
-                title = await metadata_title(self.http, track.url, providers=self.providers)
+                title = (await self.display.get(guild, track.url)).title
                 if title:
                     track = self.lib.set_reference_title(guild, track.id, title)
         return (await self.playable(guild, [track]))[0]

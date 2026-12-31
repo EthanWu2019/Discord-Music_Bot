@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import aiohttp
 
 from .config import Settings
+from .metadata import cover_url
 
 _TOKEN = "https://accounts.spotify.com/api/token"
 _SEARCH = "https://api.spotify.com/v1/search"
@@ -26,6 +27,7 @@ class SearchUnavailable(ValueError):
 class Song:
     url: str
     title: str
+    cover: str | None = None
 
 
 async def _json(response: aiohttp.ClientResponse, limit: int) -> dict:
@@ -62,7 +64,16 @@ def _top_track(data: dict) -> Song | None:
         label = f"{name} — {', '.join(artists)}" if artists else name
         label = " ".join(label.replace("\x00", "").split())[:160]
         if label:
-            return Song(f"https://open.spotify.com/track/{ident}", label)
+            album = item.get("album")
+            images = album.get("images") if isinstance(album, dict) else None
+            cover = None
+            if isinstance(images, list):
+                for image in images:
+                    if isinstance(image, dict):
+                        cover = cover_url("spotify", image.get("url"))
+                        if cover:
+                            break
+            return Song(f"https://open.spotify.com/track/{ident}", label, cover)
     return None
 
 

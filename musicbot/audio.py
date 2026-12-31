@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 import os
 import stat
@@ -42,6 +43,38 @@ def _open_regular(path: Path) -> BinaryIO:
         os.close(fd)
         raise ValueError("只接受本地普通文件。")
     return os.fdopen(fd, "rb")
+
+
+def _duration_ms(path: Path) -> int | None:
+    """Read the pre-skip and end granule, not the length of the linked video.
+
+    Only the first and last Ogg pages of our single-stream Opus cache are
+    needed. Keep this optional lookup off the event loop and audio thread.
+    """
+    try:
+        with _open_regular(path) as stream:
+            if stream.read(4) != b"OggS":
+                return None
+            head = OggPage(stream)
+            if not head.data.startswith(b"OpusHead") or len(head.data) < 12:
+                return None
+            skip = int.from_bytes(head.data[10:12], "little")
+            # 27 header bytes, up to 255 segment sizes and 255 bytes per segment.
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65307))
+            tail = stream.read(65307)
+        pos = tail.rfind(b"OggS\x00\x04")
+        if pos >= 0:
+            end = OggPage(io.BytesIO(tail[pos + 4 :]))
+            samples = end.gran_pos - skip
+            if (
+                head.serial == end.serial
+                and pos + 27 + end.segnum + sum(end.segtable) == len(tail)
+                and 0 < samples <= 7200 * _RATE
+            ):
+                return round(samples * 1000 / _RATE)
+    except (OSError, ValueError, OggError):
+        pass
+    return None
 
 
 def _packets(path: Path, max_seconds: int | None = None) -> Iterator[bytes]:
@@ -250,6 +283,8 @@ class BufferedOpusSource(discord.AudioSource):
     def __init__(self, path: Path, buffer_seconds: float = 8):
         if not math.isfinite(buffer_seconds) or not 0 <= buffer_seconds <= 120:
             raise ValueError("缓冲时间必须在 0 到 120 秒之间。")
+        self.duration_ms = _duration_ms(path)
+        self._frames_read = 0
         state = self._state = _Prefetch(max(1, math.ceil(buffer_seconds * _PACKETS_PER_SECOND)))
         self._thread = threading.Thread(
             target=state.fill, args=(path,), daemon=True, name="opus-prefetch"
@@ -267,6 +302,12 @@ class BufferedOpusSource(discord.AudioSource):
     def error(self) -> Exception | None:
         return self._state.error
 
+    @property
+    def elapsed_ms(self) -> int:
+        # Only advance for packets actually consumed, never prefetch or stall silence.
+        elapsed = self._frames_read * 1000 // _PACKETS_PER_SECOND
+        return elapsed if self.duration_ms is None else min(elapsed, self.duration_ms)
+
     def is_opus(self) -> bool:
         return True
 
@@ -278,6 +319,7 @@ class BufferedOpusSource(discord.AudioSource):
             if state.packets:
                 state.stalled_at = None
                 packet = state.packets.popleft()
+                self._frames_read += 1
                 state.condition.notify()
                 return packet
             # A transient disk stall must not signal EOF to discord.py.

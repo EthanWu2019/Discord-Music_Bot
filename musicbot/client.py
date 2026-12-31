@@ -11,6 +11,7 @@ from .commands import Controls, MusicTree, install
 from .config import Settings
 from .ingest import Ingest
 from .library import Library
+from .panels import Panels
 from .player import PlayerManager
 from .providers import LibraryFile, PlatformAudio
 
@@ -30,11 +31,13 @@ class MusicClient(discord.Client):
         )
         self.settings = settings
         self.library = Library(settings.root)
+        self.panels = Panels(self)
         self.players = PlayerManager(
             idle_seconds=settings.idle_seconds,
             buffer_seconds=settings.buffer_seconds,
             prepare_asset=self._prepare_asset,
             prepare_stream=self._prepare_stream,
+            on_change=self.panels.changed,
         )
         self.tree = MusicTree(
             self,
@@ -66,6 +69,7 @@ class MusicClient(discord.Client):
             headers={"Accept-Encoding": "identity"},
         )
         self.ingest = Ingest(self.settings, self.library, self.web)
+        await self.panels.setup()
         self.add_view(self.controls)
         commands = await self.tree.sync()
         log.info("Synced %d global commands", len(commands))
@@ -97,6 +101,7 @@ class MusicClient(discord.Client):
         try:
             await self.players.close()
         finally:
+            await self.panels.close()
             if self.web is not None:
                 await self.web.close()
             self.library.close()
